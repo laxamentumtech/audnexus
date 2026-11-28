@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file. Releases ar
 - Pace the ratings backfill with the scheduler walk's jitter. The batch request pays the jitter and cooldown once, and prefetched products in the batch skip the per-book delay; fallback fetches for stubs and failed chunks keep per-book pacing. The pacing reduces burst pressure from the backfill; it does not eliminate upstream 503s.
 - Allow book updates without genre evidence when the stored row has no genres, so legacy rows without category ladders can be repaired; stored genres stay protected on genre-less updates.
 - Supply `createdAt` on the accepted update path for book rows written before the schema required it, so the strict books validator accepts the repair.
+- Treat a static content-type rejection (for example `SinglePartIssue`) as a terminal skip in scheduled updates, so the row leaves the staleness window instead of re-logging an error and counting a failure on every pass.
 
 ## [1.18.0](https://github.com/laxamentumtech/audnexus/compare/v1.17.1...v1.18.0) (2026-11-14)
 
