@@ -421,6 +421,15 @@ run('BookHistoryStore against a replica set', () => {
 		const contender = await client?.startSession()
 		if (!contender) throw new Error('no contender session')
 		contender.startTransaction()
+		let boundTimer: NodeJS.Timeout | undefined
+		let listener:
+			| ((event: {
+					commandName: string
+					dbName: string
+					command: Record<string, unknown>
+					connectionId?: unknown
+				}) => void)
+			| undefined
 		try {
 			await db2
 				.collection('book_history_states')
@@ -446,12 +455,7 @@ run('BookHistoryStore against a replica set', () => {
 			// samples).
 			const { promise: sawFenceAttempt, resolve: sawFenceAttemptResolve } =
 				Promise.withResolvers<boolean>()
-			const listener = (event: {
-				commandName: string
-				dbName: string
-				command: Record<string, unknown>
-				connectionId?: unknown
-			}) => {
+			listener = (event) => {
 				// The `update` command carries the collection name in its
 				// `update` field (there is no `ns`), and the session id in
 				// `lsid` — both on the command document, not the event. The
@@ -476,6 +480,16 @@ run('BookHistoryStore against a replica set', () => {
 				bookId,
 				ratings: { value: '4.0', numRatings: 10, numReviews: 1 } as never
 			})
+			// Observe the repair's settlement IMMEDIATELY: if it rejects
+			// before emitting its fence `update` command (e.g. its initial
+			// state read fails), an unobserved rejection would surface as
+			// an unhandled rejection while the test waits up to the bound
+			// for a command that never arrives. Including this rejection in
+			// the sync race below also settles the race on that path instead
+			// of waiting out the 15 s bound.
+			const repairRejected = new Promise<never>((_, reject) => {
+				repair.catch(reject)
+			})
 			// Bounded, deterministic sync on the ACTUAL fence-write
 			// attempt: resolve on the first conflicting `update`
 			// `commandStarted`, or give up after the deadline. A fixed
@@ -491,13 +505,13 @@ run('BookHistoryStore against a replica set', () => {
 			// process open.
 			const BOUND_MS = 15000
 			const { promise: bound, resolve: boundResolve } = Promise.withResolvers<boolean>()
-			const boundTimer = setTimeout(() => boundResolve(false), BOUND_MS)
+			boundTimer = setTimeout(() => boundResolve(false), BOUND_MS)
 			boundTimer.unref()
 			sawFenceAttempt.then((observed) => {
 				clearTimeout(boundTimer)
 				boundResolve(observed)
 			})
-			const sawBlockedFence = await Promise.race([sawFenceAttempt, bound])
+			const sawBlockedFence = await Promise.race([sawFenceAttempt, bound, repairRejected])
 			// Committing the contender now: if the repair's fence write is
 			// blocked on it, the contender's commit releases the claim and
 			// the repair's transaction hits a write conflict; if the repair
@@ -516,6 +530,13 @@ run('BookHistoryStore against a replica set', () => {
 			// exercised the conflict path.
 			expect(sawBlockedFence).toBe(true)
 		} finally {
+			// Clear the sync scaffolding on EVERY exit (the 15 s bound
+			// winning, the fence observed, or the repair rejecting): a
+			// late-firing bound would otherwise fire after the test ends,
+			// and a leftover `commandStarted` listener would keep firing on
+			// the shared client for subsequent tests.
+			if (boundTimer) clearTimeout(boundTimer)
+			if (listener) client?.off('commandStarted', listener)
 			// The contender is committed (or already aborted after a
 			// timeout): a second abort would throw.
 			try {

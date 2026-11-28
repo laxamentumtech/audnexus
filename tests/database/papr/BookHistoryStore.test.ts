@@ -705,4 +705,66 @@ describe('persistObservation genre preservation', () => {
 		expect(calls.booksUpdateOne).toHaveLength(1)
 		expect(calls.booksUpdateOne[0].update.$set).toMatchObject({ title: 'Renamed Title' })
 	})
+
+	test('repairs a nested leaf inside an array element without dropping the sibling fields', async () => {
+		// Regression: the fallback repair loop's traversal stopped at the
+		// array-VALUED segment of an issue path: for `['narrators', 0,
+		// 'asin']` the `isElement` guard is false for the STRING segment
+		// `narrators` over the `narrators` array, so the check
+		// `Array.isArray(next) && !isElement` bailed before the numeric
+		// index was ever examined. The leaf could not be deleted, the
+		// no-progress guard exited, and the minimal-projection step dropped
+		// the whole `narrators` array — losing the VALID narrator names
+		// along with the invalid `asin`. The array property must be
+		// traversable when the next segment is a valid index, so only the
+		// invalid leaf inside the element is deleted.
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			genres,
+			narrators: [{ asin: '12345', name: 'Valid Narrator' }]
+		}
+		const { store } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `narrators`: the
+		// effective write retains the stored narrators, so only the merged
+		// projection carries the invalid `asin` leaf.
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// The returned projection is the merged write minus ONLY the
+		// invalid `asin` leaf: the narrator element survives with its
+		// VALID `name`, not dropped as part of the whole array.
+		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+		expect(result.data).toEqual(
+			expect.objectContaining({ narrators: [{ name: 'Valid Narrator' }] })
+		)
+		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
+	})
 })

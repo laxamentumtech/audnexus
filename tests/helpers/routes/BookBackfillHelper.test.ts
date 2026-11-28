@@ -1501,7 +1501,12 @@ describe('BookBackfillHelper should', () => {
 			signalArmed()
 			return repairPromise
 		})
-		mockShowHandler.mockImplementation(async () => {
+		mockShowHandler.mockImplementation(() => {
+			// Consume 30 ms of the 50 ms item budget SYNCHRONOUSLY in the
+			// handler: at the moment the repair is invoked, the handler's
+			// elapsed time is exactly 30 ms, so the repair must receive the
+			// REMAINING budget (20 ms), not a fresh 50 ms.
+			vi.advanceTimersByTime(30)
 			const cause = Object.assign(new Error('write rejected'), { code: 121 })
 			throw new Error('handler wrapper', {
 				cause: new Error('An error occurred while updating book', { cause })
@@ -1512,7 +1517,11 @@ describe('BookBackfillHelper should', () => {
 		try {
 			const pending = helper.process()
 			await repairArmed
-			vi.advanceTimersByTime(60)
+			// 20 ms more: the repair's deadline (remaining budget) must
+			// fire at 50 ms total — a repair that incorrectly received a
+			// fresh full 50 ms would not time out until 80 ms, and the
+			// item would not be failed here.
+			vi.advanceTimersByTime(20)
 			// The deadline fired and the item is FAILED while the repair is
 			// still pending: the timeout outcome is preserved, and no
 			// invalidation has happened at timeout time (asserted AFTER the
@@ -1554,7 +1563,12 @@ describe('BookBackfillHelper should', () => {
 			signalArmed()
 			return repairPromise
 		})
-		mockShowHandler.mockImplementation(async () => {
+		mockShowHandler.mockImplementation(() => {
+			// Consume 30 ms of the 50 ms item budget SYNCHRONOUSLY in the
+			// handler: at the moment the write is invoked, the handler's
+			// elapsed time is exactly 30 ms, so the repair must receive the
+			// REMAINING budget (20 ms), not a fresh 50 ms.
+			vi.advanceTimersByTime(30)
 			const cause = Object.assign(new Error('write rejected'), { code: 121 })
 			throw new Error('handler wrapper', {
 				cause: new Error('An error occurred while updating book', { cause })
@@ -1565,7 +1579,11 @@ describe('BookBackfillHelper should', () => {
 		try {
 			const pending = helper.process()
 			await repairArmed
-			vi.advanceTimersByTime(60)
+			// 20 ms more: the repair's deadline (remaining budget) must
+			// fire at 50 ms total — a repair that incorrectly received a
+			// fresh full 50 ms would not time out until 80 ms, and the
+			// item would not be failed here.
+			vi.advanceTimersByTime(20)
 			// The deadline fired and the item is FAILED while the write is
 			// still pending: the timeout outcome is preserved, and no
 			// invalidation has happened at timeout time (asserted AFTER the

@@ -819,38 +819,95 @@ export class BookHistoryStore {
 					const issue = ApiBookSchema.safeParse(fallback).error?.issues[0]
 					if (!issue || issue.path.length === 0) break
 					let node: Record<string, unknown> = fallback
-					let leaf: string | undefined
+					let leaf: string | number | undefined
 					// The ancestor chain (root first, leaf's parent last) so
 					// a post-delete climb can remove a newly invalid parent.
-					const chain: Array<[Record<string, unknown>, string]> = []
+					// `prefix` is the FULL path of the chain entry's key as
+					// seen from the root (e.g. `['narrators', 0]` for the
+					// element object inside a `narrators` array): the climb
+					// may only remove an ancestor while the projection's
+					// remaining failure lies UNDER that ancestor.
+					const chain: Array<{
+						node: Record<string, unknown>
+						segment: string | number
+						prefix: Array<string | number>
+					}> = []
 					for (let depth = 0; depth < issue.path.length; depth += 1) {
 						const segment = issue.path[depth]
-						if (typeof segment !== 'string') break
+						if (typeof segment !== 'string' && typeof segment !== 'number') break
 						if (depth === issue.path.length - 1) {
 							leaf = segment
 						} else {
 							const next = node[segment]
-							if (typeof next !== 'object' || next === null || Array.isArray(next)) {
+							// A numeric segment descends into an ARRAY
+							// element (e.g. issue path `['narrators', 0,
+							// 'asin']`): delete the offending leaf INSIDE
+							// that element, not the whole array.
+							const isElement =
+								typeof segment === 'number' &&
+								Array.isArray(next) &&
+								segment >= 0 &&
+								segment < next.length
+							// A STRING segment over an array (the `narrators`
+							// in `['narrators', 0, 'asin']`) is traversable
+							// only when the NEXT segment is a valid index
+							// into that array: the numeric element is then
+							// descended into with the bounds-checked logic
+							// below, so the leaf delete and the climb keep
+							// working on the element object.
+							const nextSegment = issue.path[depth + 1]
+							const isIndexedArrayProperty =
+								Array.isArray(next) &&
+								depth + 1 < issue.path.length &&
+								typeof nextSegment === 'number' &&
+								nextSegment >= 0 &&
+								nextSegment < next.length
+							if (
+								typeof next !== 'object' ||
+								next === null ||
+								(Array.isArray(next) && !isElement && !isIndexedArrayProperty)
+							) {
 								leaf = undefined
 								break
 							}
-							chain.push([node, segment])
+							chain.push({
+								node,
+								segment,
+								// The typeof guard above narrows every
+								// traversed segment to string | number.
+								prefix: [...issue.path.slice(0, depth), segment] as Array<string | number>
+							})
 							node = next as Record<string, unknown>
 						}
 					}
-					if (leaf === undefined || !Object.hasOwn(node, leaf)) break
-					delete node[leaf]
+					if (leaf === undefined || !Object.hasOwn(node, String(leaf))) break
+					delete node[String(leaf)]
 					parsed = toApiBook(fallback)
 					// Climb: a leaf delete that left an optional parent
 					// invalid (a required leaf the parent object demands)
 					// must continue by removing the parent — and keep
-					// climbing while a higher parent is invalid. Each climb
+					// climbing WHILE the projection's NEXT issue is still
+					// under the next ancestor (its path starts with the
+					// ancestor's prefix, or ends at the ancestor itself —
+					// the case where deleting a required leaf left the
+					// parent object invalid). If the next issue is on a
+					// DIFFERENT path (e.g. `seriesSecondary.name` after
+					// `seriesPrimary.asin` was repaired), stop climbing:
+					// the next ancestor is now valid and must survive for
+					// the outer loop to repair the other path. Each climb
 					// step deletes one present key, so the shared
 					// `pass < keys.length` bound still terminates the loop.
 					while (parsed === null) {
 						const step = chain.pop()
 						if (!step) break
-						delete step[0][step[1]]
+						const nextIssue = ApiBookSchema.safeParse(fallback).error?.issues[0]
+						if (nextIssue) {
+							const path = nextIssue.path
+							const underPrefix =
+								path.length >= step.prefix.length && step.prefix.every((p, i) => path[i] === p)
+							if (!underPrefix) break
+						}
+						delete step.node[step.segment]
 						parsed = toApiBook(fallback)
 					}
 				}

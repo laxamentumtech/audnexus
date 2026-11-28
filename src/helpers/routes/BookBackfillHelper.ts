@@ -412,7 +412,10 @@ export default class BookBackfillHelper {
 					// consumed most of the item budget cannot be followed by
 					// a repair that runs a full second budget in the
 					// background.
-					const itemStart = Date.now()
+					// Monotonic clock: a wall-clock adjustment (NTP step) must
+					// not be able to extend the budget.
+					const itemStart = performance.now()
+					let handlerElapsedMs: number
 					try {
 						// Same hard per-item deadline as the scheduler walk: a hung
 						// fetch must surface as a failure, not park the worker.
@@ -550,7 +553,7 @@ export default class BookBackfillHelper {
 									// when a deadline is configured.
 									const itemTimeoutMs = getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS
 									const remainingBudgetMs =
-										itemTimeoutMs === 0 ? 0 : itemStart + itemTimeoutMs - Date.now()
+										itemTimeoutMs === 0 ? 0 : itemStart + itemTimeoutMs - performance.now()
 									if (itemTimeoutMs > 0 && remainingBudgetMs <= 0) {
 										throw new DeadlineExceededError(`backfill ratings repair ${book.asin}`, 0)
 									}
@@ -698,6 +701,14 @@ export default class BookBackfillHelper {
 						}
 						throw error
 					} finally {
+						// The handler's own elapsed time, captured BEFORE the
+						// pacing sleeps below (jitter + adaptive cooldown, up
+						// to 7200 s): the post-handler repair must be bounded
+						// by start + full budget − handler elapsed, so a slow
+						// slow upstream pacing sleep cannot shrink the budget and
+						// throw a DeadlineExceededError for a repair that is
+						// still fully within the item's deadline.
+						handlerElapsedMs = performance.now() - itemStart
 						// A prefetched product made no upstream request in this
 						// iteration: the chunk boundary already paid the jitter
 						// and cooldown for the one batch request that supplied
@@ -821,8 +832,7 @@ export default class BookBackfillHelper {
 							// the item before the call only when a
 							// deadline is configured.
 							const itemTimeoutMs = getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS
-							const remainingBudgetMs =
-								itemTimeoutMs === 0 ? 0 : itemStart + itemTimeoutMs - Date.now()
+							const remainingBudgetMs = itemTimeoutMs === 0 ? 0 : itemTimeoutMs - handlerElapsedMs
 							if (itemTimeoutMs > 0 && remainingBudgetMs <= 0) {
 								throw new DeadlineExceededError(`backfill ratings repair ${book.asin}`, 0)
 							}
