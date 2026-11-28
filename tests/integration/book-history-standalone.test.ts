@@ -153,7 +153,14 @@ run('BookHistoryStore against a replica set', () => {
 	beforeAll(async () => {
 		history = await resolveHistoryMongo('standalone')
 		if (!history) throw new Error('no transaction-capable replica set available')
-		client = new MongoClient(history.uri, { serverSelectionTimeoutMS: 5000, ignoreUndefined: true })
+		// `monitorCommands` makes the driver emit `commandStarted` events
+		// (the fence-conflict test observes the repair's fence-write
+		// attempt on this client); off by default.
+		client = new MongoClient(history.uri, {
+			serverSelectionTimeoutMS: 5000,
+			ignoreUndefined: true,
+			monitorCommands: true
+		})
 		await client.connect()
 		// Papr validators first (the store's reads/writes go through papr
 		// models).
@@ -420,18 +427,48 @@ run('BookHistoryStore against a replica set', () => {
 				.updateOne({ _id: key }, { $set: { acceptedGeneration: 2 } }, { session: contender })
 			// Deterministic commit order: the contender's write is
 			// uncommitted, so the repair's fence $inc BLOCKS on it — the
-			// repair is observable in `currentOp` as an active command
-			// from a DIFFERENT session (its `lsid`) only while that claim
-			// is held. Committing exactly when the repair's blocked fence
-			// write appears is what makes the conflict real: the fence
-			// write fails with a write conflict, the transaction retries on
-			// a fresh snapshot, and the advanced watermark makes the fence
-			// match 0: `superseded`.
-			const admin = client?.db('admin')
-			if (!admin) throw new Error('no admin db for currentOp')
+			// repair's fence-write ATTEMPT is observable on the client as a
+			// `commandStarted` for an `update` on `book_history_states`
+			// from a session that is NOT the contender's. Committing
+			// exactly when that attempt is observed is what makes the
+			// conflict real: the fence write fails with a write conflict,
+			// the transaction retries on a fresh snapshot, and the advanced
+			// watermark makes the fence match 0: `superseded`.
 			// BSON session IDs stringify as '[object Object]' — compare
 			// canonical JSON, not String().
 			const contenderSession = JSON.stringify(contender.id?.id)
+			// Command monitoring on this client: the driver emits
+			// `commandStarted` as soon as the command is SENT to the
+			// server, before it completes (or blocks) — so the listener
+			// observes the fence-write ATTEMPT even when the write blocks
+			// on the contender's claim (a `currentOp` poll sampled 25 ms
+			// apart can miss a short-lived blocked command between
+			// samples).
+			const { promise: sawFenceAttempt, resolve: sawFenceAttemptResolve } =
+				Promise.withResolvers<boolean>()
+			const listener = (event: {
+				commandName: string
+				dbName: string
+				command: Record<string, unknown>
+				connectionId?: unknown
+			}) => {
+				// The `update` command carries the collection name in its
+				// `update` field (there is no `ns`), and the session id in
+				// `lsid` — both on the command document, not the event. The
+				// contender's own session is the one being blocked, not the
+				// repair's, so exclude it.
+				if (
+					event.commandName === 'update' &&
+					event.command.update === 'book_history_states' &&
+					JSON.stringify(
+						(event.command.lsid as { id?: unknown } | undefined)?.id
+					) !== contenderSession
+				) {
+					client?.off('commandStarted', listener)
+					sawFenceAttemptResolve(true)
+				}
+			}
+			client?.on('commandStarted', listener)
 			const repair = bookHistoryStore.persistRatingsRepair({
 				asin: fenceAsin,
 				region: REGION,
@@ -439,61 +476,28 @@ run('BookHistoryStore against a replica set', () => {
 				bookId,
 				ratings: { value: '4.0', numRatings: 10, numReviews: 1 } as never
 			})
-			// Settlement is tracked as a FLAG, never awaited inside the
-			// poll: the repair is blocked on the contender's uncommitted
-			// claim (released only AFTER the loop), so awaiting its
-			// settlement promise would block the poll until the deadline,
-			// and a promise that resolves `true` on either outcome would
-			// exit the loop on the first settled microtask.
-			let repairSettled = false
-			repair.then(
-				() => {
-					repairSettled = true
-				},
-				() => {
-					repairSettled = true
-				}
-			)
-			// Bounded, deterministic sync on the ACTUAL fence write: poll
-			// `currentOp` for the repair's blocked command (an `update`
-			// from a session that is not the contender's), or stop once the
-			// repair has already settled. A fixed delay cannot order the
-			// commit after the blocked fence write (the repair may already
-			// be done by then, passing via the no-conflict superseded
-			// path), and an unbounded poll would strand the suite if the
-			// write never blocks.
+			// Bounded, deterministic sync on the ACTUAL fence-write
+			// attempt: resolve on the first conflicting `update`
+			// `commandStarted`, or give up after the deadline. A fixed
+			// delay cannot order the commit after the blocked fence write
+			// (the repair may already be done by then, passing via the
+			// no-conflict superseded path), and an unbounded wait would
+			// strand the suite if the write never starts.
+			// The bound is a real wall-clock deadline on purpose: it bounds
+			// a REAL race (the fence write starting against the contender's
+			// uncommitted claim), which fake timers cannot express — the
+			// condition being awaited is server state, not a clock. The
+			// timer is unref'd so a late-firing bound never holds the test
+			// process open.
 			const BOUND_MS = 15000
-			const deadline = Date.now() + BOUND_MS
-			let sawBlockedFence = false
-			while (Date.now() < deadline) {
-				if (repairSettled) break
-				const ops = await admin.command({ currentOp: 1, secs_running: 0 })
-				// `currentOp` reports active operations under `inprog` (not
-				// `inprogress`). The repair's fence write is an `update` command
-				// on the `book_history_states` collection; match on the
-				// namespace and exclude the contender's own session (its write
-				// is the one being blocked, not the repair's).
-				const inprog = (ops.inprog ?? []) as Array<{
-					op?: string
-					ns?: string
-					lsid?: { id?: unknown }
-				}>
-				if (
-					inprog.some(
-						(op) =>
-							op.op === 'update' &&
-							typeof op.ns === 'string' &&
-							op.ns.endsWith('book_history_states') &&
-							JSON.stringify(op.lsid?.id) !== contenderSession
-					)
-				) {
-					sawBlockedFence = true
-					break
-				}
-				// Poll pacing only; the observed condition is the repair's
-				// blocked fence write (real-server state, not a clock).
-				await Bun.sleep(25)
-			}
+			const { promise: bound, resolve: boundResolve } = Promise.withResolvers<boolean>()
+			const boundTimer = setTimeout(() => boundResolve(false), BOUND_MS)
+			boundTimer.unref()
+			sawFenceAttempt.then((observed) => {
+				clearTimeout(boundTimer)
+				boundResolve(observed)
+			})
+			const sawBlockedFence = await Promise.race([sawFenceAttempt, bound])
 			// Committing the contender now: if the repair's fence write is
 			// blocked on it, the contender's commit releases the claim and
 			// the repair's transaction hits a write conflict; if the repair
@@ -507,8 +511,8 @@ run('BookHistoryStore against a replica set', () => {
 			}
 			const result = await repair
 			expect(result).toEqual({ modified: 0, superseded: true })
-			// The bounded sync must have observed the real blocked fence
-			// write: a test that "passed" without it would not have
+			// The bounded sync must have observed the real fence-write
+			// attempt: a test that "passed" without it would not have
 			// exercised the conflict path.
 			expect(sawBlockedFence).toBe(true)
 		} finally {
@@ -1096,8 +1100,13 @@ run('BookHistoryStore against a replica set', () => {
 		// the baselines stay in step, and record the series delta.
 		const seriesAsin = 'B0SERIEST1'
 		const db2 = collections()
-		const seriesPrimary = { asin: 'B0SERIES1', name: 'Series One', position: '1' }
-		const seriesSecondary = { asin: 'B0SERIES2', name: 'Spinoff', position: '2' }
+		// The series ASINs must satisfy `AsinSchema` (exactly 10 chars):
+		// an invalid series `asin` fails the FULL `ApiBookSchema` parse of
+		// the stored row, the row's stored values are then not the
+		// effective-write source, and the returned projection drops the
+		// stored series the test asserts below.
+		const seriesPrimary = { asin: 'B0SERIES10', name: 'Series One', position: '1' }
+		const seriesSecondary = { asin: 'B0SERIES20', name: 'Spinoff', position: '2' }
 		await db2
 			.collection('books')
 			.insertOne(
@@ -1265,8 +1274,11 @@ run('BookHistoryStore against a replica set', () => {
 		// only `seriesSecondary`; the revision records exactly that delta.
 		const mixedAsin = 'B0SERIEST2'
 		const db2 = collections()
-		const seriesPrimary = { asin: 'B0SERIES1', name: 'Series One', position: '1' }
-		const seriesSecondary = { asin: 'B0SERIES2', name: 'Spinoff', position: '2' }
+		// 10-char series ASINs (see the sibling series test): an invalid
+		// series `asin` fails the full `ApiBookSchema` parse of the stored
+		// row and the returned projection drops the stored series.
+		const seriesPrimary = { asin: 'B0SERIES10', name: 'Series One', position: '1' }
+		const seriesSecondary = { asin: 'B0SERIES20', name: 'Spinoff', position: '2' }
 		await db2.collection('books').insertOne(
 			book({
 				asin: mixedAsin,

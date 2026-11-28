@@ -1513,8 +1513,18 @@ describe('BookBackfillHelper should', () => {
 			const pending = helper.process()
 			await repairArmed
 			vi.advanceTimersByTime(60)
-			// The deadline fired, but the repair has NOT settled yet: no
-			// invalidation at timeout time.
+			// The deadline fired and the item is FAILED while the repair is
+			// still pending: the timeout outcome is preserved, and no
+			// invalidation has happened at timeout time (asserted AFTER the
+			// failed result is awaited — the timeout catch microtask must
+			// have run, so an invalidation it caused would be visible).
+			await expect(pending).resolves.toEqual({
+				total: 1,
+				updated: 0,
+				skipped: 0,
+				terminalSkipped: 0,
+				failed: 1
+			})
 			expect(mockRedisDel).not.toHaveBeenCalled()
 			// The repair settles (commits) after the deadline: the
 			// settlement observer must now invalidate.
@@ -1523,15 +1533,6 @@ describe('BookBackfillHelper should', () => {
 			// deleteOne) without touching the fake timers.
 			for (let i = 0; i < 12; i++) await Promise.resolve()
 			expect(mockRedisDel).toHaveBeenCalledTimes(1)
-			// The item still counts failed: the timeout outcome is
-			// preserved.
-			await expect(pending).resolves.toEqual({
-				total: 1,
-				updated: 0,
-				skipped: 0,
-				terminalSkipped: 0,
-				failed: 1
-			})
 		} finally {
 			vi.useRealTimers()
 			resetPerformanceConfig()
@@ -1565,14 +1566,11 @@ describe('BookBackfillHelper should', () => {
 			const pending = helper.process()
 			await repairArmed
 			vi.advanceTimersByTime(60)
-			// The deadline fired, but the write has NOT settled yet: no
-			// invalidation at timeout time.
-			expect(mockRedisDel).not.toHaveBeenCalled()
-			// The write settles (commits) after the deadline: the
-			// settlement observer must now invalidate.
-			settleRepair({ modifiedCount: 1 })
-			for (let i = 0; i < 12; i++) await Promise.resolve()
-			expect(mockRedisDel).toHaveBeenCalledTimes(1)
+			// The deadline fired and the item is FAILED while the write is
+			// still pending: the timeout outcome is preserved, and no
+			// invalidation has happened at timeout time (asserted AFTER the
+			// failed result is awaited — the timeout catch microtask must
+			// have run, so an invalidation it caused would be visible).
 			await expect(pending).resolves.toEqual({
 				total: 1,
 				updated: 0,
@@ -1580,10 +1578,55 @@ describe('BookBackfillHelper should', () => {
 				terminalSkipped: 0,
 				failed: 1
 			})
+			expect(mockRedisDel).not.toHaveBeenCalled()
+			// The write settles (commits) after the deadline: the
+			// settlement observer must now invalidate.
+			settleRepair({ modifiedCount: 1 })
+			for (let i = 0; i < 12; i++) await Promise.resolve()
+			expect(mockRedisDel).toHaveBeenCalledTimes(1)
 		} finally {
 			vi.useRealTimers()
 			resetPerformanceConfig()
 		}
+	})
+
+	test('runs the legacy ratings repair with no deadline when the item timeout is 0', async () => {
+		// Regression: `SCHEDULER_ITEM_TIMEOUT_MS: 0` is the documented
+		// "no deadline" setting — the handler's `withDeadline` guard is
+		// disabled. The repair's remaining-budget check must honor the
+		// same contract: with a zero configured timeout there is no
+		// deadline to consume, so the pre-call check must NOT fail the
+		// item (the consumed-budget math `itemStart + 0 - now` is always
+		// <= 0 and would always throw), and the repair must run
+		// unbounded. A positive configured timeout keeps the
+		// remaining-budget behavior.
+		mockBookFind.mockReset()
+		mockBookFind.mockResolvedValueOnce([books[0]]).mockResolvedValueOnce([])
+		mockFreshData = bookWithRatings
+		mockBookUpdateOne.mockResolvedValue({ modifiedCount: 1 })
+		mockShowHandler.mockImplementation(async () => {
+			const cause = Object.assign(new Error('write rejected'), { code: 121 })
+			throw new Error('handler wrapper', {
+				cause: new Error('An error occurred while updating book', { cause })
+			})
+		})
+		setPerformanceConfig(createTestPerformanceConfig({ SCHEDULER_ITEM_TIMEOUT_MS: 0 }))
+		try {
+			await expect(helper.process()).resolves.toEqual({
+				total: 1,
+				updated: 1,
+				skipped: 0,
+				terminalSkipped: 0,
+				failed: 0
+			})
+		} finally {
+			resetPerformanceConfig()
+		}
+		// The repair ran and committed (the pre-call budget check did not
+		// fail the item), and the committed row's cache entry was
+		// invalidated.
+		expect(mockBookUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockRedisDel).toHaveBeenCalledTimes(1)
 	})
 })
 

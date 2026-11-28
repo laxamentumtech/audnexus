@@ -406,6 +406,13 @@ export default class BookBackfillHelper {
 						}
 					)
 					let updatedBook: ApiAuthorProfile | ApiBook | ApiChapter | undefined
+					// The item budget starts when the handler starts: the
+					// post-handler repairs below receive only the REMAINING
+					// budget (start + full budget − now), so a handler that
+					// consumed most of the item budget cannot be followed by
+					// a repair that runs a full second budget in the
+					// background.
+					const itemStart = Date.now()
 					try {
 						// Same hard per-item deadline as the scheduler walk: a hung
 						// fetch must surface as a failure, not park the worker.
@@ -527,10 +534,30 @@ export default class BookBackfillHelper {
 									| Promise<{ modifiedCount: number }>
 									| undefined
 								try {
+									// The handler already consumed part of the
+									// item budget: bound the repair with the
+									// REMAINING budget so a slow transaction
+									// cannot commit in the background past the
+									// scheduler item timeout (in sequential
+									// mode the next book would wait for it).
+									// `withDeadline` treats `<= 0` as "guard
+									// disabled" — which is also what a
+									// configured item timeout of 0 means
+									// (documented "no deadline" setting): the
+									// handler ran with no deadline, so the
+									// repair must too. A fully consumed budget
+									// must fail the item before the call only
+									// when a deadline is configured.
+									const itemTimeoutMs = getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS
+									const remainingBudgetMs =
+										itemTimeoutMs === 0 ? 0 : itemStart + itemTimeoutMs - Date.now()
+									if (itemTimeoutMs > 0 && remainingBudgetMs <= 0) {
+										throw new DeadlineExceededError(`backfill ratings repair ${book.asin}`, 0)
+									}
 									if (isBookHistoryEnabled() && helper.persistedGeneration !== undefined) {
 										// The handler's deadline has already
 										// cleared: bound the repair with the
-										// same per-item budget so a slow
+										// REMAINING per-item budget so a slow
 										// transaction cannot commit in the
 										// background past the scheduler item
 										// timeout (in sequential mode the next
@@ -545,7 +572,7 @@ export default class BookBackfillHelper {
 										repairPromise = fencedRepairPromise
 										const repair: RatingsRepairResult = await withDeadline(
 											fencedRepairPromise,
-											getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS,
+											remainingBudgetMs,
 											`backfill ratings repair ${book.asin}`
 										)
 										if (repair.superseded) {
@@ -559,9 +586,10 @@ export default class BookBackfillHelper {
 										modified = repair.modified
 									} else {
 										// The legacy write is a plain model
-										// call: bound it with the same budget
-										// so a hung updateOne cannot park the
-										// walk past the scheduler item timeout.
+										// call: bound it with the REMAINING
+										// budget so a hung updateOne cannot
+										// park the walk past the scheduler
+										// item timeout.
 										const bookModel = BookModel as unknown as {
 											updateOne: (
 												filter: object,
@@ -581,7 +609,7 @@ export default class BookBackfillHelper {
 										repairPromise = legacyRepairPromise
 										const repair: { modifiedCount: number } = await withDeadline(
 											legacyRepairPromise,
-											getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS,
+											remainingBudgetMs,
 											`backfill ratings repair ${book.asin}`
 										)
 										modified = repair.modifiedCount
@@ -768,7 +796,36 @@ export default class BookBackfillHelper {
 						(helper.historyDisposition === undefined || helper.historyDisposition === 'rejected')
 					) {
 						let modified: number
+						// The underlying repair promise, captured so a
+						// timeout can attach a settlement observer to it
+						// (the same pattern as the validation-recovery
+						// repair above). `withDeadline` only stops AWAITING
+						// — the background repair can commit AFTER the
+						// deadline, so the cache invalidation must land
+						// after that commit, not at the timeout.
+						let repairPromise:
+							| Promise<RatingsRepairResult>
+							| Promise<{ modifiedCount: number }>
+							| undefined
 						try {
+							// The handler already consumed part of the
+							// item budget: bound the repair with the
+							// REMAINING budget so a slow transaction cannot
+							// commit in the background past the scheduler
+							// `withDeadline` treats `<= 0` as
+							// "guard disabled" — which is also what a
+							// configured item timeout of 0 means
+							// (documented "no deadline" setting): the
+							// handler ran with no deadline, so the repair
+							// must too. A fully consumed budget must fail
+							// the item before the call only when a
+							// deadline is configured.
+							const itemTimeoutMs = getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS
+							const remainingBudgetMs =
+								itemTimeoutMs === 0 ? 0 : itemStart + itemTimeoutMs - Date.now()
+							if (itemTimeoutMs > 0 && remainingBudgetMs <= 0) {
+								throw new DeadlineExceededError(`backfill ratings repair ${book.asin}`, 0)
+							}
 							if (isBookHistoryEnabled() && helper.persistedGeneration !== undefined) {
 								// History-enabled: revalidate the accepted-generation
 								// fence ATOMICALLY with the write. The `rejected`
@@ -779,18 +836,20 @@ export default class BookBackfillHelper {
 								// of the conditional update, so a superseded
 								// generation matches 0 and writes nothing. The
 								// handler's deadline has already cleared, so bound
-								// the repair with the same per-item budget (a slow
-								// transaction must not commit in the background
-								// past the scheduler item timeout).
+								// the repair with the REMAINING per-item budget (a
+								// slow transaction must not commit in the
+								// background past the scheduler item timeout).
+								const fencedRepairPromise = bookHistoryStore.persistRatingsRepair({
+									asin: book.asin,
+									region,
+									generation: helper.persistedGeneration,
+									bookId: book._id,
+									ratings
+								})
+								repairPromise = fencedRepairPromise
 								const repair = await withDeadline(
-									bookHistoryStore.persistRatingsRepair({
-										asin: book.asin,
-										region,
-										generation: helper.persistedGeneration,
-										bookId: book._id,
-										ratings
-									}),
-									getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS,
+									fencedRepairPromise,
+									remainingBudgetMs,
 									`backfill ratings repair ${book.asin}`
 								)
 								if (repair.superseded) {
@@ -820,10 +879,10 @@ export default class BookBackfillHelper {
 								// unrelated missing content fields, so bypass
 								// validation (content writes keep full validation)
 								// — otherwise the row can never leave the target
-								// set. The filter re-checks `ratings` so a row that
+								// set. The filter re-checkes `ratings` so a row that
 								// gained ratings concurrently is never touched.
 								// The legacy write is a plain model call: bound
-								// it with the same budget so a hung updateOne
+								// it with the REMAINING budget so a hung updateOne
 								// cannot park the walk past the scheduler item
 								// timeout.
 								const bookModel = BookModel as unknown as {
@@ -835,17 +894,19 @@ export default class BookBackfillHelper {
 										modifiedCount: number
 									}>
 								}
+								const legacyRepairPromise = bookModel.updateOne(
+									{ _id: book._id, ratings: { $exists: false } },
+									{
+										$set: { ratings },
+										$unset: { ratingsBackfillSkip: '' },
+										$currentDate: { updatedAt: true }
+									},
+									{ bypassDocumentValidation: true }
+								)
+								repairPromise = legacyRepairPromise
 								const repair = await withDeadline(
-									bookModel.updateOne(
-										{ _id: book._id, ratings: { $exists: false } },
-										{
-											$set: { ratings },
-											$unset: { ratingsBackfillSkip: '' },
-											$currentDate: { updatedAt: true }
-										},
-										{ bypassDocumentValidation: true }
-									),
-									getPerformanceConfig().SCHEDULER_ITEM_TIMEOUT_MS,
+									legacyRepairPromise,
+									remainingBudgetMs,
 									`backfill ratings repair ${book.asin}`
 								)
 								modified = repair.modifiedCount
@@ -856,8 +917,19 @@ export default class BookBackfillHelper {
 								// write: a timed-out repair may still commit
 								// in the background, so the row may already
 								// carry ratings. Invalidate the rating-less
-								// cache entry a prior read left behind
-								// (best-effort — the TTL covers a miss), then
+								// cache entry a prior read left behind —
+								// but AFTER the background repair SETTLES
+								// (commits or aborts), not at the timeout: a
+								// concurrent read in the gap between a
+								// timeout-time invalidation and the late
+								// commit would repopulate the cache from the
+								// still-rating-less row, and the later commit
+								// carries no further invalidation, so a stale
+								// entry survives until TTL. Attach a
+								// best-effort settlement observer to the
+								// repair promise (the `withDeadline`
+								// late-rejection pattern) that runs the
+								// invalidation once the write settles, then
 								// rethrow so the row is retried on the next
 								// pass (a committed row is no longer in the
 								// target set).
@@ -868,11 +940,22 @@ export default class BookBackfillHelper {
 									region,
 									this.logger
 								)
-								try {
-									await cacheHelper.deleteOne()
-								} catch {
-									// Best-effort: the entry expires on its TTL.
-								}
+								// A DeadlineExceededError can only come from
+								// the awaited repair (or the pre-call budget
+								// check, which leaves no promise to observe),
+								// so the promise exists here when a write
+								// started (the optional chain is a type-level
+								// guard for the budget-check case).
+								repairPromise
+									?.catch(() => undefined)
+									.finally(async () => {
+										try {
+											await cacheHelper.deleteOne()
+										} catch {
+											// Best-effort: the entry
+											// expires on its TTL.
+										}
+									})
 							}
 							throw error
 						}

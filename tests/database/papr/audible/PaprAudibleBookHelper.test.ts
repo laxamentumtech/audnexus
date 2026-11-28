@@ -7,6 +7,12 @@ const mockFindOne = mock()
 const mockInsertOne = mock()
 const mockDeleteOne = mock()
 const mockFind = mock()
+// The aggregation-pipeline writes (ratings merge, malformed-ratings repair)
+// go through the NATIVE collection: a separate mock so a test can prove the
+// pipeline did NOT also land on the papr model's `updateOne` (whose
+// `timestampUpdateFilter` would transform the pipeline array into a
+// replacement document).
+const mockNativeUpdateOne = mock()
 
 mock.module('#config/models/Book', () => ({
 	default: {
@@ -15,11 +21,8 @@ mock.module('#config/models/Book', () => ({
 		insertOne: mockInsertOne,
 		deleteOne: mockDeleteOne,
 		find: mockFind,
-		// The ratings pipeline update is sent through the native collection
-		// (not the papr model, whose `timestampUpdateFilter` would transform
-		// the pipeline array into a replacement document).
 		collection: {
-			updateOne: mockUpdateOne
+			updateOne: mockNativeUpdateOne
 		}
 	}
 }))
@@ -51,8 +54,8 @@ import {
  * The aggregation-pipeline update a ratings-bearing write issues: every
  * evidence value is stored as a `$literal` (plain catalog data, never an
  * expression), the incoming ratings ride as a `$mergeObjects` merge over
- * the stored `ratings`, and the driver computes `updatedAt` (`$currentDate`
- * is not a pipeline stage).
+ * the stored `ratings` (the incoming operand `$literal`-wrapped too), and
+ * `$$NOW` computes `updatedAt` (`$currentDate` is not a pipeline stage).
  */
 const expectedRatingsPipeline = (
 	evidence: Record<string, unknown>
@@ -75,16 +78,20 @@ const expectedRatingsPipeline = (
 							]
 						},
 						{
-							value: ratings.value,
-							numRatings: ratings.numRatings,
-							numReviews: ratings.numReviews,
-							distribution: ratings.distribution,
-							performanceDistribution: ratings.performanceDistribution,
-							storyDistribution: ratings.storyDistribution
+							$literal: {
+								value: ratings.value,
+								numRatings: ratings.numRatings,
+								numReviews: ratings.numReviews,
+								distribution: ratings.distribution,
+								performanceDistribution: ratings.performanceDistribution,
+								storyDistribution: ratings.storyDistribution
+							}
 						}
 					]
 				},
 				createdAt: bookWithoutProjection._id.getTimestamp(),
+				// The merge branch $sets a literal `new Date()` (a valid
+				// pipeline value); only the REPAIR branch uses `$$NOW`.
 				updatedAt: expect.any(Date)
 			}
 		},
@@ -98,6 +105,7 @@ let options: ApiQueryString
 
 beforeEach(() => {
 	mockUpdateOne.mockReset()
+	mockNativeUpdateOne.mockReset()
 	mockFindOne.mockReset()
 	mockInsertOne.mockReset()
 	mockDeleteOne.mockReset()
@@ -111,13 +119,15 @@ beforeEach(() => {
 	}
 	helper = new PaprAudibleBookHelper(asin, options)
 
-	mockUpdateOne.mockResolvedValue({
+	const updateResult = {
 		acknowledged: true,
 		matchedCount: 1,
 		modifiedCount: 1,
 		upsertedCount: 0,
 		upsertedId: bookWithoutProjection._id
-	})
+	}
+	mockUpdateOne.mockResolvedValue(updateResult)
+	mockNativeUpdateOne.mockResolvedValue(updateResult)
 	mockFindOne.mockResolvedValue(bookWithoutProjection)
 	mockInsertOne.mockResolvedValue(bookWithoutProjection)
 	spyOn(checkers, 'isBookDocument').mockReturnValue(true)
@@ -264,8 +274,9 @@ describe('PaprAudibleBookHelper should', () => {
 		// the empty incoming genres carry no genre evidence, so genres is
 		// ABSENT from the $set — MongoDB leaves the stored ladder untouched
 		// and a concurrent refresh is never restored from a stale snapshot.
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
-		const update = mockUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		const update = mockNativeUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
 		expect(update[0].$set.summary).toEqual({ $literal: '' })
 		expect(update[0].$set).not.toHaveProperty('genres')
 		// The stored genres survive the write: the post-update read returns
@@ -299,8 +310,9 @@ describe('PaprAudibleBookHelper should', () => {
 		// evidence, so genres is ABSENT from the $set — the concurrently
 		// refreshed row's genres B are never clobbered by a stale snapshot
 		// and the stored value survives the write.
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
-		const update = mockUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		const update = mockNativeUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
 		expect(update[0].$set.summary).toEqual({ $literal: '' })
 		expect(update[0].$set).not.toHaveProperty('genres')
 		expect(result.data?.genres).toEqual(genresB)
@@ -335,12 +347,14 @@ describe('PaprAudibleBookHelper should', () => {
 		helper.setData(incoming)
 		const result = await helper.createOrUpdate()
 		expect(result.modified).toBe(true)
-		expect(mockUpdateOne).toHaveBeenCalledWith(
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		expect(mockNativeUpdateOne).toHaveBeenCalledWith(
 			{ asin, $or: [{ region: { $exists: false } }, { region: options.region }] },
 			expectedRatingsPipeline(incomingWithoutGenres)
 		)
 		// genres is absent from the $set, so the stored ladder survives.
-		const update = mockUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
+		const update = mockNativeUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
 		expect(update[0].$set).not.toHaveProperty('genres')
 		expect(result.data?.genres).toEqual(parsedBook.genres)
 	})
@@ -397,7 +411,10 @@ describe('PaprAudibleBookHelper should', () => {
 			.mockResolvedValue(bookWithoutGenresWithoutProjection) // raw reads + post-update
 		helper.setData(parsedBookWithoutGenres)
 		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
+		// The ratings-bearing write is the pipeline merge through the
+		// native collection (not a plain $set).
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
 	})
 	test('update', async () => {
 		const obj = { data: parsedBook, modified: true }
@@ -409,8 +426,12 @@ describe('PaprAudibleBookHelper should', () => {
 		// Evidence-only write: the incoming book's own fields ride as
 		// `$literal` values, and the ratings block rides as a `$mergeObjects`
 		// merge — a concurrent Goodreads change is never clobbered by a
-		// whole-object rewrite.
-		expect(mockUpdateOne).toHaveBeenCalledWith(
+		// whole-object rewrite. The pipeline lands on the NATIVE collection
+		// only — the papr model's `updateOne` (which would mangle the
+		// pipeline array) must not see it.
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		expect(mockNativeUpdateOne).toHaveBeenCalledWith(
 			{ asin: asin, $or: [{ region: { $exists: false } }, { region: options.region }] },
 			expectedRatingsPipeline(parsedBook)
 		)
@@ -437,8 +458,9 @@ describe('PaprAudibleBookHelper should', () => {
 		helper.setData(incoming)
 		const result = await helper.update()
 		expect(result.modified).toBe(true)
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
-		const update = mockUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		const update = mockNativeUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
 		// The `ratings` object is rewritten only by the merge: no
 		// `ratings.goodreads` sub-field is carried by the merge, so the
 		// stored Goodreads survives.
@@ -448,10 +470,13 @@ describe('PaprAudibleBookHelper should', () => {
 		expect(mergeObjects).toHaveLength(2)
 		expect(mergeObjects[1]).not.toHaveProperty('goodreads')
 		expect(mergeObjects[1]).not.toHaveProperty('ratings.goodreads')
-		// The observed rating fields land in the merge.
-		expect(mergeObjects[1]).toMatchObject({
-			value: ratings.value,
-			numRatings: ratings.numRatings
+		// The observed rating fields land in the merge, `$literal`-wrapped
+		// (plain catalog data, never an aggregation expression).
+		expect(mergeObjects[1]).toEqual({
+			$literal: expect.objectContaining({
+				value: ratings.value,
+				numRatings: ratings.numRatings
+			})
 		})
 	})
 	test('createOrUpdate tags-only change persists the effective write', async () => {
@@ -472,7 +497,9 @@ describe('PaprAudibleBookHelper should', () => {
 		helper.setData(incoming as typeof parsedBook)
 		const result = await helper.createOrUpdate()
 		expect(result.modified).toBe(true)
-		expect(mockUpdateOne).toHaveBeenCalledWith(
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		expect(mockNativeUpdateOne).toHaveBeenCalledWith(
 			{ asin, $or: [{ region: { $exists: false } }, { region: options.region }] },
 			expectedRatingsPipeline(incoming)
 		)
@@ -496,11 +523,13 @@ describe('PaprAudibleBookHelper should', () => {
 		helper.setData(incoming as typeof parsedBook)
 		const result = await helper.createOrUpdate()
 		expect(result.modified).toBe(true)
-		expect(mockUpdateOne).toHaveBeenCalledWith(
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		expect(mockNativeUpdateOne).toHaveBeenCalledWith(
 			{ asin, $or: [{ region: { $exists: false } }, { region: options.region }] },
 			expectedRatingsPipeline(incomingWithoutGenres)
 		)
-		const update = mockUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
+		const update = mockNativeUpdateOne.mock.calls[0][1] as { $set: Record<string, unknown> }[]
 		expect(update[0].$set).not.toHaveProperty('genres')
 		// The stored genres survive the write (post-update read).
 		expect(result.data?.genres).toEqual(parsedBook.genres)
@@ -531,7 +560,9 @@ describe('PaprAudibleBookHelper should', () => {
 		// `$literal` values (title change and every other incoming field);
 		// T1's tags are not restored from the stale snapshot — they survive
 		// untouched.
-		expect(mockUpdateOne).toHaveBeenCalledWith(
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		expect(mockNativeUpdateOne).toHaveBeenCalledWith(
 			{ asin, $or: [{ region: { $exists: false } }, { region: options.region }] },
 			expectedRatingsPipeline(incoming)
 		)
@@ -592,19 +623,45 @@ describe('PaprAudibleBookHelper should', () => {
 		// The fast path was bypassed: update() ran and reported a write.
 		expect(result.modified).toBe(true)
 		// The no-incoming-ratings branch clears the malformed parent with a
-		// pipeline $unset (a plain $set would leave it in place), sent
-		// through the native collection.
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
-		const [filter, update] = mockUpdateOne.mock.calls[0] as [unknown, unknown]
+		// CONDITIONAL `$$REMOVE` (a plain $set would leave it in place; an
+		// unconditional $unset would nuke a concurrently repaired value),
+		// sent through the native collection.
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		const [filter, update] = mockNativeUpdateOne.mock.calls[0] as [unknown, unknown]
 		expect(Array.isArray(update)).toBe(true)
-		expect(filter).toEqual({
-			asin: asin,
-			$or: [{ region: { $exists: false } }, { region: options.region }]
-		})
+		// The repair targets the exact row this read resolved (by `_id`),
+		// not the asin+region identity: a region-less sibling is never
+		// written when the exact row was concurrently deleted.
+		expect(filter).toEqual({ _id: bookWithoutProjection._id })
 		const pipeline = update as Record<string, unknown>[]
-		expect(pipeline.some((stage) => '$unset' in stage && stage.$unset.includes('ratings'))).toBe(
+		const setStage = pipeline.find((stage) => '$set' in stage) as { $set: Record<string, unknown> }
+		// The removal is conditional on the LIVE field: a valid object
+		// survives, everything else is removed. The fallback must be the
+		// BARE `$$REMOVE` variable — a `$literal` wrapper would store the
+		// string "$$REMOVE" in the row instead of removing the field.
+		expect(setStage.$set.ratings).toEqual({
+			$cond: [
+				{ $eq: [{ $type: '$ratings' }, 'object'] },
+				'$ratings',
+				'$$REMOVE'
+			]
+		})
+		// `$$NOW` computes the timestamp: `$currentDate` is not a pipeline
+		// stage, so no standalone $currentDate stage may appear. The value
+		// must be the BARE `$$NOW` variable — `$date` takes a date string +
+		// format, not an expression, so wrapping `$$NOW` in `$date` is
+		// invalid in a pipeline `$set`.
+		expect(setStage.$set.updatedAt).toEqual('$$NOW')
+		expect(pipeline.some((stage) => '$currentDate' in stage)).toBe(false)
+		// The backfill-skip marker is cleared unconditionally (it is an
+		// internal marker, safe to always remove on an accepted write).
+		expect(pipeline.some((stage) => '$unset' in stage && stage.$unset.includes('ratingsBackfillSkip'))).toBe(
 			true
 		)
+		expect(
+			pipeline.some((stage) => '$unset' in stage && stage.$unset.includes('ratings'))
+		).toBe(false)
 	})
 	test('createOrUpdate repairs a malformed-ratings row with the pipeline merge when the incoming book carries ratings', async () => {
 		// Symmetric case: the incoming book DOES carry ratings, so the
@@ -625,14 +682,41 @@ describe('PaprAudibleBookHelper should', () => {
 		expect(result.modified).toBe(true)
 		// The ratings-bearing write is the pipeline merge through the
 		// native collection (not a plain $set).
-		expect(mockUpdateOne).toHaveBeenCalledTimes(1)
-		const update = mockUpdateOne.mock.calls[0][1] as unknown
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
+		const update = mockNativeUpdateOne.mock.calls[0][1] as unknown
 		expect(Array.isArray(update)).toBe(true)
 		const pipeline = update as Record<string, unknown>[]
 		const setStage = pipeline.find((stage) => '$set' in stage)
 		expect(setStage).toBeDefined()
 		const setStageDoc = setStage as { $set: Record<string, unknown> }
 		expect(setStageDoc.$set.ratings).toHaveProperty('$mergeObjects')
+	})
+	test('update treats a concurrent deletion of the repaired row as no-success', async () => {
+		// The repair write filters by the exact row's `_id`. If the row was
+		// deleted between the read and the write, `matchedCount` is 0: a
+		// concurrent deletion, not a successful repair (the write must not
+		// report `modified: true` on a row that no longer exists).
+		const stored = {
+			...bookWithoutProjection,
+			ratings: null
+		} as unknown as BookDocument
+		mockFindOne.mockResolvedValue(stored)
+		mockNativeUpdateOne.mockResolvedValueOnce({
+			acknowledged: true,
+			matchedCount: 0,
+			modifiedCount: 0,
+			upsertedCount: 0,
+			upsertedId: null
+		})
+		helper.setData({ ...parsedBookWithoutGenres, ratings: undefined })
+		const result = await helper.update()
+		expect(result.modified).toBe(false)
+		// The row is gone: the result is the stored row minus the malformed
+		// `ratings` (the last known projection), not a fresh read.
+		expect(result.data).toEqual({ ...parsedBook, ratings: undefined })
+		expect(mockNativeUpdateOne).toHaveBeenCalledTimes(1)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
 	})
 })
 
@@ -658,7 +742,9 @@ describe('PaprAudibleBookHelper should catch error when', () => {
 		)
 	})
 	test('update', async () => {
-		mockUpdateOne.mockRejectedValue(new Error('error'))
+		// The ratings-bearing write is the pipeline merge through the
+		// native collection: its rejection is what `update()` surfaces.
+		mockNativeUpdateOne.mockRejectedValue(new Error('error'))
 		helper.setData(parsedBook)
 		await expect(helper.update()).rejects.toThrow(
 			`An error occurred while updating book ${asin} in the DB`
@@ -720,7 +806,9 @@ describe('PaprAudibleBookHelper should log error when', () => {
 		)
 		helperWithLogger.setData(parsedBook)
 		mockFindOne.mockResolvedValueOnce(bookWithoutProjection)
-		mockUpdateOne.mockRejectedValue(new Error('DB error'))
+		// The ratings-bearing write is the pipeline merge through the
+		// native collection: its rejection is what `update()` surfaces.
+		mockNativeUpdateOne.mockRejectedValue(new Error('DB error'))
 		await expect(helperWithLogger.update()).rejects.toThrow(
 			`An error occurred while updating book ${asin} in the DB`
 		)

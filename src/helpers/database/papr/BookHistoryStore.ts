@@ -793,21 +793,66 @@ export class BookHistoryStore {
 				}
 				delete fallback.ratingsBackfillSkip
 				let parsed = toApiBook(fallback)
-				// Drop schema-violating keys one at a time and re-validate
+				// Drop schema-violating LEAVES one at a time and re-validate
 				// (a legacy non-URL `image` is the known offender). Bounded by
 				// the initial key count: each productive pass removes one
 				// PRESENT key, so more passes than keys means no progress — an
 				// already-absent key (e.g. a required `title` the stored row
 				// emptied) can be reported forever and must not spin the loop.
+				// The FULL issue path is descended, not just `path[0]`: a
+				// nested offender (e.g. `ratings.goodreads.value`) deletes
+				// only the offending leaf, preserving sibling fields a
+				// top-level delete would nuke (freshly written valid ratings
+				// in the same block). Deleting a leaf can leave the OPTIONAL
+				// parent object itself invalid (e.g. `seriesPrimary.name: ''`
+				// leaves `{}` behind — `ApiSeriesSchema` requires `name`),
+				// and the next parse would then report the MISSING required
+				// field, whose path ends at the now-present parent — a
+				// leaf delete would find nothing left to remove and the
+				// no-progress guard would stop the loop with the parent
+				// still in place. So after each leaf delete, climb the
+				// ancestor chain (root excluded) and delete any parent the
+				// projection still rejects: the same one-deletion-per-pass
+				// bound applies, so the climb cannot spin.
 				const keys = Object.keys(fallback)
 				for (let pass = 0; parsed === null && pass < keys.length; pass += 1) {
 					const issue = ApiBookSchema.safeParse(fallback).error?.issues[0]
-					const path = issue?.path[0]
-					if (path === undefined || typeof path !== 'string' || !Object.hasOwn(fallback, path)) {
-						break
+					if (!issue || issue.path.length === 0) break
+					let node: Record<string, unknown> = fallback
+					let leaf: string | undefined
+					// The ancestor chain (root first, leaf's parent last) so
+					// a post-delete climb can remove a newly invalid parent.
+					const chain: Array<[Record<string, unknown>, string]> = []
+					for (let depth = 0; depth < issue.path.length; depth += 1) {
+						const segment = issue.path[depth]
+						if (typeof segment !== 'string') break
+						if (depth === issue.path.length - 1) {
+							leaf = segment
+						} else {
+							const next = node[segment]
+							if (typeof next !== 'object' || next === null || Array.isArray(next)) {
+								leaf = undefined
+								break
+							}
+							chain.push([node, segment])
+							node = next as Record<string, unknown>
+						}
 					}
-					delete fallback[path]
+					if (leaf === undefined || !Object.hasOwn(node, leaf)) break
+					delete node[leaf]
 					parsed = toApiBook(fallback)
+					// Climb: a leaf delete that left an optional parent
+					// invalid (a required leaf the parent object demands)
+					// must continue by removing the parent — and keep
+					// climbing while a higher parent is invalid. Each climb
+					// step deletes one present key, so the shared
+					// `pass < keys.length` bound still terminates the loop.
+					while (parsed === null) {
+						const step = chain.pop()
+						if (!step) break
+						delete step[0][step[1]]
+						parsed = toApiBook(fallback)
+					}
 				}
 				if (parsed === null) {
 					// Deletion cannot reach a valid projection (the offender is

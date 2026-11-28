@@ -634,4 +634,75 @@ describe('persistObservation genre preservation', () => {
 		// write carries: the returned data is the merged projection.
 		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
 	})
+
+	test('removes an optional parent left invalid by a nested leaf delete in the fallback repair', async () => {
+		// Regression: the fallback repair loop deleted only the PRECISE
+		// failing leaf. For a legacy row whose required NESTED leaf is
+		// invalid (`seriesPrimary.name: ''`), deleting the `name` leaf
+		// left the OPTIONAL parent `seriesPrimary` as `{}` — itself
+		// invalid (missing required `name`). The next parse reported the
+		// MISSING field, the `hasOwn` guard found nothing left to delete
+		// and stopped, the `minimal` projection stayed empty (no partial
+		// subset of required fields parses), and the fallback returned
+		// the UNMERGED incoming book — losing the stored fields the
+		// effective write retained (here, the stored `rating` the
+		// genre-less incoming omitted). The loop must continue by
+		// removing the now-invalid optional parent so the full merged
+		// projection (minus the bad series) is returned.
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			genres,
+			seriesPrimary: { name: '' }
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `rating` (an optional
+		// field the stored row carries): the effective write retains the
+		// stored `rating`, so only the merged projection has it.
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// The returned projection is the MERGED write minus the invalid
+		// series: it retains the stored `rating` the incoming omitted and
+		// the stored genres, and drops the bad `seriesPrimary` entirely
+		// (not just its `name` leaf).
+		expect(result.data).toMatchObject({
+			title: 'Renamed Title',
+			rating: '4.5',
+			genres
+		})
+		expect(result.data).not.toHaveProperty('seriesPrimary')
+		// The committed write landed (the merge preserved the stored
+		// `rating` into the returned projection — the regression that the
+		// leaf-only loop lost it).
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		expect(calls.booksUpdateOne[0].update.$set).toMatchObject({ title: 'Renamed Title' })
+	})
 })
