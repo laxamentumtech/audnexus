@@ -767,4 +767,190 @@ describe('persistObservation genre preservation', () => {
 		)
 		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
 	})
+
+	test('removes a malformed array element by index, preserving the valid siblings', async () => {
+		// Regression: a numeric leaf over an array (a malformed narrator
+		// ELEMENT) was removed with `delete`, leaving a HOLE (sparse
+		// array). Zod 4 re-reports the hole at the same index, the
+		// prefix check passes, and the climb drops the ENTIRE `narrators`
+		// array — losing the VALID sibling narrator. The element must be
+		// removed by index (splice) so the array stays dense and the
+		// valid narrator survives the repair.
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			genres,
+			narrators: [{ name: '' }, { name: 'Valid Narrator' }]
+		}
+		const { store } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `narrators`: the
+		// effective write retains the stored narrators, so only the merged
+		// projection carries the malformed element.
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// The malformed element (empty `name`) is gone; the VALID
+		// narrator survives — not dropped with the whole array.
+		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+		expect(result.data).toEqual(
+			expect.objectContaining({ narrators: [{ name: 'Valid Narrator' }] })
+		)
+		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
+	})
+
+	test('repairs an independently invalid sibling field without dropping the whole optional parent', async () => {
+		// Regression: the climb's prefix check conflated 'the next error
+		// is under the ancestor' with 'the next error was CAUSED by this
+		// deletion'. For `seriesPrimary: { name, asin: 123, position: 456 }`
+		// the loop deleted the invalid `asin` leaf; the NEXT error
+		// (`seriesPrimary.position`) shared the prefix, so the climb
+		// dropped the WHOLE `seriesPrimary` — losing the VALID `name`,
+		// even though `position` was independently repairable by the
+		// outer loop on a later pass. A deletion can only invalidate the
+		// parent object ITSELF, never a sibling field: the climb must
+		// stop when the next error extends the prefix with a PRESENT
+		// segment.
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			genres,
+			seriesPrimary: { name: 'Valid Series', asin: 123, position: 456 }
+		}
+		const { store } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `seriesPrimary`: the
+		// effective write retains the stored series, so only the merged
+		// projection carries the invalid leaves.
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// `seriesPrimary` SURVIVES with its valid `name` intact; BOTH
+		// invalid leaves (`asin`, `position`) are repaired away — not the
+		// whole series dropped.
+		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+		expect(result.data).toEqual(
+			expect.objectContaining({ seriesPrimary: { name: 'Valid Series' } })
+		)
+		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
+	})
+
+	test('repairs more invalid leaves than the document has root keys', async () => {
+		// Regression: the loop was bounded by the ROOT key count (~12).
+		// A stored row with N>12 narrators each carrying an invalid
+		// optional `asin` needs one leaf pass per narrator; the old bound
+		// exited early and the minimal-projection step dropped the WHOLE
+		// `narrators` array, losing the stored metadata. The loop must be
+		// bounded by progress (the document changed) so every offender is
+		// repaired and the array is preserved.
+		const narrators = Array.from({ length: 18 }, (_, i) => ({
+			name: `Narrator ${i}`,
+			asin: 12345
+		}))
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			genres,
+			narrators
+		}
+		// The fixture MUST exceed the repair document's ROOT key count:
+		// the stored row carries every `validBook()` field plus `genres`
+		// and `narrators` (16 root keys), so the invalid-leaf count has
+		// to be strictly above it for a key-count bound to be
+		// insufficient — 18 invalid `asin` leaves > 16 root keys.
+		expect(narrators.length).toBeGreaterThan(Object.keys(stored).length)
+		const { store } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `narrators`: the
+		// effective write retains the stored narrators, so only the merged
+		// projection carries the invalid `asin` leaves.
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// ALL 18 narrators survive with their names; every invalid
+		// `asin` leaf is repaired away — the array is not dropped.
+		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+		const keptNarrators = result.data.narrators
+		expect(keptNarrators).toHaveLength(18)
+		expect(keptNarrators?.map((n) => n.name)).toEqual(narrators.map((n) => n.name))
+		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
+	})
 })

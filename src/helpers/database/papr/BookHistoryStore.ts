@@ -795,10 +795,18 @@ export class BookHistoryStore {
 				let parsed = toApiBook(fallback)
 				// Drop schema-violating LEAVES one at a time and re-validate
 				// (a legacy non-URL `image` is the known offender). Bounded by
-				// the initial key count: each productive pass removes one
-				// PRESENT key, so more passes than keys means no progress — an
-				// already-absent key (e.g. a required `title` the stored row
-				// emptied) can be reported forever and must not spin the loop.
+				// PROGRESS, not a key count: keep looping while the projection
+				// still fails and the pass made progress (the document
+				// changed). A stored row with many offenders — e.g. N>12
+				// narrators each carrying an invalid optional `asin` — needs
+				// one leaf pass per offender, far more than the ~12 ROOT
+				// keys, so a key-count bound would exit early and the
+				// minimal-projection step would drop whole arrays of stored
+				// metadata. The progress check also preserves the no-progress
+				// semantics: a reported key that is ALREADY ABSENT (e.g. a
+				// required `title` the stored row emptied — Zod re-reports
+				// it on the same path forever) deletes nothing, so the pass
+				// changes nothing and must not spin the loop.
 				// The FULL issue path is descended, not just `path[0]`: a
 				// nested offender (e.g. `ratings.goodreads.value`) deletes
 				// only the offending leaf, preserving sibling fields a
@@ -814,8 +822,12 @@ export class BookHistoryStore {
 				// ancestor chain (root excluded) and delete any parent the
 				// projection still rejects: the same one-deletion-per-pass
 				// bound applies, so the climb cannot spin.
-				const keys = Object.keys(fallback)
-				for (let pass = 0; parsed === null && pass < keys.length; pass += 1) {
+				// Progress-bound loop: each pass must change the document
+				// (a deletion) to run again; a pass that deletes nothing
+				// (an absent/unreachable reported key) breaks.
+				for (;;) {
+					if (parsed !== null) break
+					const snapshot = JSON.stringify(fallback)
 					const issue = ApiBookSchema.safeParse(fallback).error?.issues[0]
 					if (!issue || issue.path.length === 0) break
 					let node: Record<string, unknown> = fallback
@@ -826,7 +838,10 @@ export class BookHistoryStore {
 					// seen from the root (e.g. `['narrators', 0]` for the
 					// element object inside a `narrators` array): the climb
 					// may only remove an ancestor while the projection's
-					// remaining failure lies UNDER that ancestor.
+					// NEXT failure is AT that ancestor's exact path (the
+					// ancestor itself is now invalid) — never for a failure
+					// that merely extends the path into a SIBLING the
+					// deletion did not cause.
 					const chain: Array<{
 						node: Record<string, unknown>
 						segment: string | number
@@ -881,22 +896,38 @@ export class BookHistoryStore {
 						}
 					}
 					if (leaf === undefined || !Object.hasOwn(node, String(leaf))) break
-					delete node[String(leaf)]
+					// A numeric leaf over an ARRAY is an ELEMENT: `delete`
+					// leaves a HOLE (sparse array), which Zod re-reports at
+					// the same index, and the climb then drops the WHOLE
+					// array — losing the valid siblings. Splice by index so
+					// the array stays DENSE; the next parse validates the
+					// remaining elements at their NEW indices (nothing
+					// stale is carried forward).
+					if (typeof leaf === 'number' && Array.isArray(node)) {
+						node.splice(leaf, 1)
+					} else {
+						delete node[String(leaf)]
+					}
 					parsed = toApiBook(fallback)
-					// Climb: a leaf delete that left an optional parent
-					// invalid (a required leaf the parent object demands)
-					// must continue by removing the parent — and keep
-					// climbing WHILE the projection's NEXT issue is still
-					// under the next ancestor (its path starts with the
-					// ancestor's prefix, or ends at the ancestor itself —
-					// the case where deleting a required leaf left the
-					// parent object invalid). If the next issue is on a
-					// DIFFERENT path (e.g. `seriesSecondary.name` after
-					// `seriesPrimary.asin` was repaired), stop climbing:
-					// the next ancestor is now valid and must survive for
-					// the outer loop to repair the other path. Each climb
-					// step deletes one present key, so the shared
-					// `pass < keys.length` bound still terminates the loop.
+					// Climb: a leaf delete can only invalidate the parent
+					// object ITSELF (a required leaf the parent demands,
+					// e.g. deleting `seriesPrimary.name` leaves `{}`) — it
+					// cannot newly invalidate a SIBLING field. So keep
+					// climbing only while the projection's NEXT issue was
+					// CAUSED by this deletion: the issue is at the
+					// ancestor itself (path == prefix), or it extends the
+					// prefix by exactly one segment that is now ABSENT
+					// from the parent — Zod reports the missing required
+					// field by name, so that is the field we just
+					// removed. When the next issue extends the prefix
+					// with a PRESENT segment (a sibling with its own
+					// invalid value, e.g. `seriesPrimary.position` after
+					// `seriesPrimary.asin` was repaired), STOP the climb:
+					// the sibling was independently invalid before this
+					// deletion and must survive for the outer loop to
+					// repair it on a later pass. Each climb step deletes
+					// one present key, so the shared progress bound still
+					// terminates the loop.
 					while (parsed === null) {
 						const step = chain.pop()
 						if (!step) break
@@ -906,10 +937,30 @@ export class BookHistoryStore {
 							const underPrefix =
 								path.length >= step.prefix.length && step.prefix.every((p, i) => path[i] === p)
 							if (!underPrefix) break
+							const isAncestorItself = path.length === step.prefix.length
+							let isCausedByDeletion = isAncestorItself
+							if (!isAncestorItself && path.length === step.prefix.length + 1) {
+								const child = step.node[step.segment]
+								isCausedByDeletion =
+									typeof child === 'object' &&
+									child !== null &&
+									!Array.isArray(child) &&
+									!Object.hasOwn(child, String(path[step.prefix.length]))
+							}
+							if (!isCausedByDeletion) break
 						}
-						delete step.node[step.segment]
+						if (typeof step.segment === 'number' && Array.isArray(step.node)) {
+							step.node.splice(step.segment, 1)
+						} else {
+							delete step.node[step.segment]
+						}
 						parsed = toApiBook(fallback)
 					}
+					// No progress: this pass deleted nothing (an absent or
+					// unreachable reported key — e.g. a required `title`
+					// the stored row emptied, which Zod re-reports on the
+					// same path forever). Break instead of spinning.
+					if (JSON.stringify(fallback) === snapshot) break
 				}
 				if (parsed === null) {
 					// Deletion cannot reach a valid projection (the offender is
