@@ -602,7 +602,7 @@ describe('UpdateScheduler should', () => {
 	})
 
 	describe('adaptive cooldown integration', () => {
-		test('serial mode sleeps the cooldown after every item, including failures', async () => {
+		test('serial mode checks the cooldown before starting each item', async () => {
 			setPerformanceConfig(
 				createTestPerformanceConfig({
 					USE_PARALLEL_SCHEDULER: false,
@@ -617,7 +617,9 @@ describe('UpdateScheduler should', () => {
 
 			await helper.updateAuthors()
 
-			// one cooldown sleep per item — the rejection did not skip it
+			expect(mockSleepCooldown.mock.invocationCallOrder[0]).toBeLessThan(
+				mockAuthorHandler.mock.invocationCallOrder[0]
+			)
 			expect(mockSleepCooldown).toHaveBeenCalledTimes(2)
 		})
 
@@ -645,7 +647,7 @@ describe('UpdateScheduler should', () => {
 			expect(mockRegisterSuccess).toHaveBeenCalledTimes(1)
 		})
 
-		test('parallel mode sleeps the cooldown after every item, including failures', async () => {
+		test('parallel mode checks the cooldown before starting each item', async () => {
 			setPerformanceConfig(
 				createTestPerformanceConfig({ USE_PARALLEL_SCHEDULER: true, JITTER_MS: { min: 0, max: 0 } })
 			)
@@ -658,8 +660,9 @@ describe('UpdateScheduler should', () => {
 
 			await helper.updateAuthors()
 
-			// parallel mode must pace too (shared upstream reputation) —
-			// once per item, and after the rejection
+			expect(mockSleepCooldown.mock.invocationCallOrder[1]).toBeLessThan(
+				mockAuthorHandler.mock.invocationCallOrder[1]
+			)
 			expect(mockSleepCooldown).toHaveBeenCalledTimes(2)
 		})
 

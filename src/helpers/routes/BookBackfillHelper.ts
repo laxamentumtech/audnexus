@@ -325,6 +325,8 @@ export default class BookBackfillHelper {
 					)
 					let updatedBook: ApiAuthorProfile | ApiBook | ApiChapter | undefined
 					try {
+						// A preceding job may have reached its last item during a cooldown.
+						if (!prefetched.has(`${region}:${book.asin}`)) await sleepCooldown()
 						// Same hard per-item deadline as the scheduler walk: a hung
 						// fetch must surface as a failure, not park the worker.
 						updatedBook = await withDeadline(
@@ -440,22 +442,8 @@ export default class BookBackfillHelper {
 						// live worker runs a fixed 10 s jitter). Only fallback
 						// books — stubs or a failed chunk — pace per book.
 						if (!prefetched.get(`${region}:${book.asin}`)) {
-							// Serial pacing, same ladder as the scheduler walk:
-							// the backfill used to run unjittered and drew 503s
-							// within seconds, driving the shared adaptive
-							// cooldown to its 7200 s ceiling and stalling every
-							// pass on the worker. Jitter first, then the
-							// cooldown — and in the finally so a rejected book
-							// still paces the next one.
+							// A failed fetch must still pace the next fallback.
 							await jitteredSleep()
-							// Adaptive upstream-pressure cooldown (see
-							// adaptiveCooldown.ts): the backfill shares the
-							// worker's single upstream reputation, so it must
-							// honor the same growth/decay ladder as the
-							// scheduler walk instead of grinding at full speed.
-							// In the finally so a rejected book still paces the
-							// next one.
-							await sleepCooldown()
 						}
 					}
 					// Pre-order first: a future releaseDate means the refreshed

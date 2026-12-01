@@ -16,7 +16,7 @@ import sleep from '#helpers/utils/sleep'
  * 503 seen by any request must raise the bar for all of them.
  *
  * Registration happens inside fetchPlus (the single choke point for upstream
- * HTTP); batch loops only read getCooldownMs() and sleep it between items.
+ * HTTP). Batch loops use sleepCooldown() to honor the active deadline.
  */
 const DEFAULT_BASE_MS = 120_000
 const DEFAULT_MAX_MS = 7_200_000
@@ -45,12 +45,13 @@ function parsePositiveEnv(raw: string | undefined, fallback: number): number {
 
 let consecutiveRateLimited = 0
 let cooldownMs = 0
-/** Highest ladder/Retry-After value reached in the current consecutive
- * rate-limit streak (resets on a success). A rate-limit within a streak
- * never shortens the outstanding cooldown — only a genuine success does. */
+/** Highest penalty in the current streak. A weaker signal cannot lower it. */
 let streakMs = 0
+// The wait expires independently of the ladder, which only resets on success.
+let notBefore = 0
+let reportedDeadline = 0
 
-/** Optional logger notified when the cooldown grows, for ops visibility. */
+/** Optional logger for penalty changes and waits. */
 let notify: ((message: string) => void) | null = null
 
 export function setCooldownLogger(notifyFn: (message: string) => void): void {
@@ -60,13 +61,9 @@ export function setCooldownLogger(notifyFn: (message: string) => void): void {
 /**
  * Record a rate-limit response (429/503/504). Each consecutive one doubles
  * the inter-item cooldown: base, 2×base, 4×base, … capped at max. A response
- * that carries an explicit Retry-After hints at the server's own window; the
- * cooldown never drops below that hint. The cooldown is also max-kept within
- * a streak: a rate-limit that computes a smaller ladder value than the
- * outstanding one (e.g. a headerless 503 after a long Retry-After) never
- * shortens the wait — only a genuine success relaxes it (and a success
- * restarts the ladder from base).
- * @returns the new cooldown in milliseconds
+ * that carries Retry-After can raise the penalty up to the cap. A smaller
+ * penalty never shortens an existing deadline.
+ * @returns the current penalty in milliseconds
  */
 export function registerRateLimited(retryAfterMs?: number): number {
 	consecutiveRateLimited += 1
@@ -81,6 +78,10 @@ export function registerRateLimited(retryAfterMs?: number): number {
 	streakMs = Math.max(streakMs, candidate)
 	const previousMs = cooldownMs
 	cooldownMs = streakMs
+	// Pace waiting off an absolute not-before instant, not the penalty
+	// level: every rate-limit extends the deadline (including one that
+	// holds the ladder at cap), and never shortens an outstanding one.
+	notBefore = Math.max(notBefore, performance.now() + cooldownMs)
 	// Notify only on an actual growth: a headerless 503 inside a long streak
 	// repeats the outstanding cooldown and must not log a fresh growth event.
 	if (cooldownMs > previousMs) {
@@ -92,7 +93,9 @@ export function registerRateLimited(retryAfterMs?: number): number {
 /**
  * Record a successful (2xx) response. Halve the cooldown and clear the
  * consecutive counter so a single later 503 starts the ladder from base,
- * not from where a long failure streak left it.
+ * not from where a long failure streak left it. The not-before deadline is
+ * deliberately untouched: a success must not shorten an outstanding
+ * deadline (e.g. a pending Retry-After window) — only its expiry does.
  * @returns the new cooldown in milliseconds
  */
 export function registerSuccess(): number {
@@ -102,10 +105,7 @@ export function registerSuccess(): number {
 	return cooldownMs
 }
 
-/**
- * Current cooldown without registering anything. Loops sleep this between
- * items; zero means no rate-limit pressure observed.
- */
+/** The current ladder penalty. It can stay nonzero after the deadline expires. */
 export function getCooldownMs(): number {
 	return cooldownMs
 }
@@ -118,12 +118,21 @@ export function getConsecutiveRateLimited(): number {
 }
 
 /**
- * Sleep the current cooldown, if any. Resolves immediately when there is no
- * pressure, so loops can call this unconditionally after each item.
+ * Sleep until the shared deadline. Recheck after each wake because another
+ * request may have extended it in the meantime.
  */
 export async function sleepCooldown(): Promise<void> {
-	if (cooldownMs <= 0) return
-	await sleep(cooldownMs)
+	for (;;) {
+		const remaining = notBefore - performance.now()
+		if (remaining <= 0) return
+		// Report the actual wait once per deadline, even if the penalty stayed at the cap.
+		if (notify && reportedDeadline !== notBefore) {
+			reportedDeadline = notBefore
+			notify(`Waiting ${Math.ceil(remaining / 1000)}s for upstream cooldown`)
+		}
+		// ceil: a truncating timer must never wake us before the deadline.
+		await sleep(Math.ceil(remaining))
+	}
 }
 
 /** Test hook: zero all state. */
@@ -131,5 +140,7 @@ export function resetCooldown(): void {
 	consecutiveRateLimited = 0
 	cooldownMs = 0
 	streakMs = 0
+	notBefore = 0
+	reportedDeadline = 0
 	notify = null
 }

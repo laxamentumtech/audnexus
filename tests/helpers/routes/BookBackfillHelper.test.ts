@@ -336,15 +336,25 @@ describe('BookBackfillHelper should', () => {
 		await expect(helper.process()).resolves.toEqual({ total: 1, updated: 0, skipped: 1, terminalSkipped: 0, failed: 0 })
 	})
 
-	test('sleeps the adaptive cooldown even when the handler rejects', async () => {
-		// The rejection path (e.g. an upstream 503) must still pace the next
-		// book — the cooldown sleep runs in a finally around the handler.
+	test('waits out an existing cooldown before the first fallback request', async () => {
 		mockBookFind.mockReset()
 		mockBookFind.mockResolvedValueOnce([books[0]]).mockResolvedValueOnce([])
-		mockShowHandler.mockImplementation(async () => {
-			throw new Error('upstream 503')
+		const firstWait = Promise.withResolvers<void>()
+		const cooldownElapsed = Promise.withResolvers<void>()
+		mockSleepCooldown.mockImplementationOnce(() => {
+			firstWait.resolve()
+			return cooldownElapsed.promise
 		})
-		await expect(helper.process()).resolves.toEqual({ total: 1, updated: 0, skipped: 0, terminalSkipped: 0, failed: 1 })
+		mockShowHandler.mockRejectedValueOnce(new Error('upstream 503'))
+		const pass = helper.process()
+		try {
+			await Promise.race([firstWait.promise, pass])
+			expect(mockShowHandler).not.toHaveBeenCalled()
+		} finally {
+			cooldownElapsed.resolve()
+			await pass
+		}
+		await expect(pass).resolves.toEqual({ total: 1, updated: 0, skipped: 0, terminalSkipped: 0, failed: 1 })
 		expect(mockJitteredSleep).toHaveBeenCalledTimes(1)
 		expect(mockSleepCooldown).toHaveBeenCalledTimes(1)
 		expect(mockRegisterSuccess).not.toHaveBeenCalled()
@@ -1188,9 +1198,13 @@ describe('BookBackfillHelper should', () => {
 			mockBookFind.mockReset()
 			mockBookFind.mockResolvedValueOnce([books[0]]).mockResolvedValueOnce([])
 			const neverSettles = Promise.withResolvers<unknown>()
-			mockShowHandler.mockImplementation(() => neverSettles.promise)
+			const started = Promise.withResolvers<void>()
+			mockShowHandler.mockImplementation(() => {
+				started.resolve()
+				return neverSettles.promise
+			})
 			const pending = helper.process()
-			await Promise.resolve() // let the walk reach the awaited deadline
+			await started.promise
 			vi.advanceTimersByTime(60)
 			await expect(pending).resolves.toEqual({ total: 1, updated: 0, skipped: 0, terminalSkipped: 0, failed: 1 })
 		} finally {

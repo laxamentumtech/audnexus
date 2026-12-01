@@ -1,6 +1,7 @@
 import type { FastifyRedis } from '@fastify/redis'
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { ObjectId } from 'mongodb'
+import { setImmediate } from 'node:timers/promises'
 
 import { resetPerformanceConfig, setPerformanceConfig } from '#config/performance'
 import UpdateScheduler from '#helpers/utils/UpdateScheduler'
@@ -15,19 +16,16 @@ mock.module('#config/models/Author', () => ({
 	default: { find: mockAuthorFind, updateOne: mockAuthorUpdateOne }
 }))
 
-// Mutable per-test state the mock reads at access time (the class body must
-// not capture values at definition time or a test's mid-run mutation would be
-// ignored by every subsequent instance).
-const authorFreshData = { fetched: true, persisted: true }
+const cachedAuthors = new Set<string>()
 
 mock.module('#helpers/routes/AuthorShowHelper', () => ({
 	default: class AuthorShowHelper {
 		handler = mockAuthorHandler
-		get fetchedFreshData() {
-			return authorFreshData.fetched
-		}
-		get persisted() {
-			return authorFreshData.persisted
+		fetchedFreshData: boolean
+		persisted = true
+
+		constructor(asin: string) {
+			this.fetchedFreshData = !cachedAuthors.has(asin)
 		}
 	}
 }))
@@ -41,6 +39,10 @@ mock.module('#helpers/utils/adaptiveCooldown', () => ({
 	sleepCooldown: mockSleepCooldown,
 	registerSuccess: mockRegisterSuccess
 }))
+
+const mockJitteredSleep = mock()
+
+mock.module('#helpers/utils/jitteredSleep', () => ({ jitteredSleep: mockJitteredSleep }))
 
 mock.module('@fastify/redis', () => ({}))
 
@@ -82,8 +84,9 @@ describe('UpdateScheduler parallel processing', () => {
 		mockSleepCooldown.mockReset()
 		mockSleepCooldown.mockResolvedValue(undefined)
 		mockRegisterSuccess.mockReset()
-		authorFreshData.fetched = true
-		authorFreshData.persisted = true
+		mockJitteredSleep.mockReset()
+		mockJitteredSleep.mockResolvedValue(undefined)
+		cachedAuthors.clear()
 	})
 
 	afterEach(() => {
@@ -117,9 +120,7 @@ describe('UpdateScheduler parallel processing', () => {
 			return undefined
 		})
 
-		const randomSpy = spyOn(Math, 'random').mockReturnValue(0)
 		await expect(helper.updateAuthors()).resolves.toMatchObject({ total: 12, updated: 12 })
-		randomSpy.mockRestore()
 
 		expect(maxConcurrent).toBeLessThanOrEqual(5)
 	})
@@ -153,9 +154,7 @@ describe('UpdateScheduler parallel processing', () => {
 			return undefined
 		})
 
-		const randomSpy = spyOn(Math, 'random').mockReturnValue(0)
 		await expect(helper.updateAuthors()).resolves.toMatchObject({ total: 6, updated: 6 })
-		randomSpy.mockRestore()
 
 		expect(maxConcurrent).toBeLessThanOrEqual(5)
 	})
@@ -176,14 +175,42 @@ describe('UpdateScheduler parallel processing', () => {
 			.mockResolvedValueOnce(undefined)
 			.mockResolvedValueOnce(undefined)
 
-		const randomSpy = spyOn(Math, 'random').mockReturnValue(0)
 		await expect(helper.updateAuthors()).resolves.toMatchObject({ total: 3, failures: 1 })
-		randomSpy.mockRestore()
 
 		expect(mockAuthorHandler).toHaveBeenCalledTimes(3)
 	})
 
-	it('sleeps the adaptive cooldown after every item (including failures) and decays only on fresh fetches', async () => {
+	it('staggers starts across regions without waiting for the previous request to finish', async () => {
+		setPerformanceConfig(
+			createTestPerformanceConfig({ USE_PARALLEL_SCHEDULER: true, SCHEDULER_CONCURRENCY: 2 })
+		)
+		mockAuthorFind
+			.mockResolvedValueOnce([makeStaleDoc('A1', 'us'), makeStaleDoc('A2', 'uk')])
+			.mockResolvedValueOnce([])
+		const first = Promise.withResolvers<void>()
+		const jitterElapsed = Promise.withResolvers<void>()
+		mockJitteredSleep.mockImplementationOnce(() => jitterElapsed.promise)
+		mockAuthorHandler.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(undefined)
+
+		const pass = helper.updateAuthors()
+		try {
+			await setImmediate()
+			expect(mockJitteredSleep).toHaveBeenCalledTimes(1)
+			expect(mockAuthorHandler).toHaveBeenCalledTimes(1)
+			expect(mockSleepCooldown).toHaveBeenCalledTimes(1)
+			jitterElapsed.resolve()
+			await setImmediate()
+			expect(mockAuthorHandler).toHaveBeenCalledTimes(2)
+			expect(mockSleepCooldown).toHaveBeenCalledTimes(2)
+		} finally {
+			first.resolve()
+			jitterElapsed.resolve()
+			await pass
+		}
+		await expect(pass).resolves.toMatchObject({ total: 2, updated: 2 })
+	})
+
+	it('checks the cooldown before requests and decays only on fresh fetches', async () => {
 		setPerformanceConfig(
 			createTestPerformanceConfig({
 				USE_PARALLEL_SCHEDULER: true,
@@ -196,27 +223,18 @@ describe('UpdateScheduler parallel processing', () => {
 
 		mockAuthorFind.mockResolvedValueOnce(authors).mockResolvedValueOnce([])
 		// A2 returns stored data (fetchedFreshData stays false on that call);
-		// A3 rejects (e.g. an upstream 503). All three must sleep the
-		// cooldown — the rejection must not skip it — and only the two fresh
-		// fetches register a usable success.
-		mockAuthorHandler.mockImplementation(async () => {
-			authorFreshData.fetched = true
-			const callNumber = mockAuthorHandler.mock.calls.length
-			if (callNumber === 2) {
-				authorFreshData.fetched = false // stored-data return
-				return undefined
-			}
-			if (callNumber === 3) {
-				throw new Error('upstream 503')
-			}
-			return undefined
-		})
+		// A3 rejects (for example, on an upstream 503). All three must check
+		// the cooldown before starting. Cached data and failures do not count
+		// as fresh fetches.
+		cachedAuthors.add('A2')
+		mockAuthorHandler
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce(undefined)
+			.mockRejectedValueOnce(new Error('upstream 503'))
 
-		const randomSpy = spyOn(Math, 'random').mockReturnValue(0)
 		await helper.updateAuthors()
-		randomSpy.mockRestore()
 
 		expect(mockSleepCooldown).toHaveBeenCalledTimes(3)
-		expect(mockRegisterSuccess).toHaveBeenCalledTimes(2)
+		expect(mockRegisterSuccess).toHaveBeenCalledTimes(1)
 	})
 })

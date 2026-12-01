@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+
+const mockSleep = mock<(ms: number) => Promise<void>>()
+mock.module('#helpers/utils/sleep', () => ({ default: mockSleep }))
 
 import {
 	getConsecutiveRateLimited,
@@ -129,5 +132,87 @@ describe('adaptiveCooldown', () => {
 		resetCooldown()
 		registerRateLimited()
 		expect(messages).toHaveLength(0)
+	})
+})
+
+describe('adaptiveCooldown deadline', () => {
+	const cap = 7_200_000
+	let now: number
+	let wakes: Array<() => void>
+
+	beforeEach(() => {
+		now = 0
+		wakes = []
+		spyOn(performance, 'now').mockImplementation(() => now)
+		mockSleep.mockReset()
+		mockSleep.mockImplementation(() => {
+			const timer = Promise.withResolvers<void>()
+			wakes.push(timer.resolve)
+			return timer.promise
+		})
+	})
+
+	afterEach(() => mock.restore())
+
+	test('does not wait again after an elapsed cooldown without a new signal', async () => {
+		registerRateLimited(cap)
+		const first = sleepCooldown()
+		expect(mockSleep).toHaveBeenCalledWith(cap)
+		now = cap
+		wakes[0]()
+		await first
+
+		const later = [sleepCooldown(), sleepCooldown()]
+		expect(mockSleep).toHaveBeenCalledTimes(1)
+		await Promise.all(later)
+	})
+
+	test('a late waiter sleeps only the time left in the shared cooldown', async () => {
+		registerRateLimited()
+		const messages: string[] = []
+		setCooldownLogger((message) => messages.push(message))
+		const early = sleepCooldown()
+		now = 60_000
+		const late = sleepCooldown()
+		expect(mockSleep.mock.calls).toEqual([[120_000], [60_000]])
+		expect(messages).toEqual(['Waiting 120s for upstream cooldown'])
+
+		now = 120_000
+		wakes.forEach((wake) => wake())
+		await Promise.all([early, late])
+	})
+
+	test('a new throttle at the cap extends and reports an existing wait', async () => {
+		registerRateLimited(cap)
+		const messages: string[] = []
+		setCooldownLogger((message) => messages.push(message))
+		const waiting = sleepCooldown()
+		now = 60_000
+		registerRateLimited()
+
+		now = cap
+		wakes[0]()
+		await Promise.resolve()
+		expect(mockSleep.mock.calls).toEqual([[cap], [60_000]])
+		expect(messages).toEqual([
+			'Waiting 7200s for upstream cooldown',
+			'Waiting 60s for upstream cooldown'
+		])
+
+		now += 60_000
+		wakes[1]()
+		await waiting
+	})
+
+	test('a concurrent success cannot shorten an outstanding Retry-After', async () => {
+		registerRateLimited(900_000)
+		now = 60_000
+		registerSuccess()
+		const waiting = sleepCooldown()
+		expect(mockSleep.mock.calls).toEqual([[840_000]])
+
+		now = 900_000
+		wakes[0]()
+		await waiting
 	})
 })

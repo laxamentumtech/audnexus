@@ -190,7 +190,7 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `UPDATE_INTERVAL_BOOKS` | `UPDATE_INTERVAL` (else `30`) | Days between book update passes. `0` disables only the book schedule. |
 | `UPDATE_INTERVAL_CHAPTERS` | `30` | Days between chapter update passes. `0` disables the chapter schedule. |
 | `UPDATE_THRESHOLD` | `7` | Minimum age in days before checking a document for updates again. |
-| `RATE_LIMIT_COOLDOWN_BASE_MS` | `120000` | Initial inter-item cooldown after consecutive rate-limit responses. |
+| `RATE_LIMIT_COOLDOWN_BASE_MS` | `120000` | Initial cooldown after an upstream rate-limit response. New signals can extend the wait. |
 | `RATE_LIMIT_COOLDOWN_MAX_MS` | `7200000` | Maximum adaptive cooldown in milliseconds. |
 | `HTTP_MAX_SOCKETS` | `50` | Maximum pooled HTTP sockets. Values above `50` are clamped. |
 | `HTTP_TIMEOUT_MS` | `30000` | HTTP request timeout in milliseconds. |
@@ -199,7 +199,7 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `SCHEDULER_BATCH_SIZE` | `1000` | Documents per pagination batch, capped at `10000`. |
 | `SCHEDULER_ITEM_TIMEOUT_MS` | `120000` | Per-item wait deadline in milliseconds. `0` disables it. A late handler can continue and its writes can still land. |
 | `SCHEDULER_MAX_ITEMS` | `0` | Maximum documents visited per pass. `0` means unlimited. |
-| `JITTER_MS` | `0-5000` | Random pacing range in milliseconds, as `min-max` or a bare maximum. |
+| `JITTER_MS` | `0-5000` | Random delay between scheduled item starts in both serial and parallel mode, in milliseconds. Use `min-max` or a bare maximum. |
 | `AUDIBLE_BATCH_SIZE` | `1` | Ratings-backfill batch size. Values from `2` to `50` use Audible's undocumented multi-ASIN endpoint for same-region books. Stubs and failed chunks fall back to individual requests. |
 
 The worker creates or refreshes the enabled schedules and enqueues startup passes where needed. You do not need to set up the scheduler manually.

@@ -131,10 +131,7 @@ class UpdateScheduler {
 
 	/**
 	 * Process a single stale document: run its type's show helper under the
-	 * per-item deadline, map the result to an outcome, and apply the shared
-	 * pacing (serial jitter + adaptive cooldown) after every item including
-	 * failures. The three public wrappers keep the per-type helper selection
-	 * and deadline label.
+	 * per-item deadline and map the result to an outcome.
 	 */
 	private async processItem(
 		makeHelper: (
@@ -146,8 +143,7 @@ class UpdateScheduler {
 			persisted: boolean
 		},
 		labelPrefix: string,
-		doc: StaleDocumentWithRegion,
-		options: { withDelay: boolean } = { withDelay: false }
+		doc: StaleDocumentWithRegion
 	): Promise<ItemOutcome> {
 		const helper = makeHelper(doc.asin, doc.region ?? 'us')
 		try {
@@ -175,27 +171,13 @@ class UpdateScheduler {
 				return 'unchanged'
 			}
 			throw error
-		} finally {
-			// Pacing jitter is a serial-walk concern (items are sequential
-			// there); in parallel mode the per-region concurrency limit is the
-			// pacing.
-			if (options.withDelay) {
-				await jitteredSleep()
-			}
-			// Adaptive upstream-pressure cooldown (see adaptiveCooldown.ts):
-			// runs in BOTH modes and after failures. Sits outside the item
-			// deadline on purpose: a 2-hour cooldown must not be cut.
-			await sleepCooldown()
 		}
 	}
 
 	/**
 	 * Process a single author update
 	 */
-	private processAuthor(
-		author: StaleDocumentWithRegion,
-		options?: { withDelay: boolean }
-	): Promise<ItemOutcome> {
+	private processAuthor(author: StaleDocumentWithRegion): Promise<ItemOutcome> {
 		return this.processItem(
 			(asin, region) =>
 				new AuthorShowHelper(
@@ -205,18 +187,14 @@ class UpdateScheduler {
 					{ logger: this.logger }
 				),
 			'author',
-			author,
-			options
+			author
 		)
 	}
 
 	/**
 	 * Process a single book update
 	 */
-	private processBook(
-		book: StaleDocumentWithRegion,
-		options?: { withDelay: boolean }
-	): Promise<ItemOutcome> {
+	private processBook(book: StaleDocumentWithRegion): Promise<ItemOutcome> {
 		return this.processItem(
 			(asin, region) =>
 				new BookShowHelper(
@@ -229,18 +207,14 @@ class UpdateScheduler {
 					}
 				),
 			'book',
-			book,
-			options
+			book
 		)
 	}
 
 	/**
 	 * Process a single chapter update
 	 */
-	private processChapter(
-		chapter: StaleDocumentWithRegion,
-		options?: { withDelay: boolean }
-	): Promise<ItemOutcome> {
+	private processChapter(chapter: StaleDocumentWithRegion): Promise<ItemOutcome> {
 		return this.processItem(
 			(asin, region) =>
 				new ChapterShowHelper(
@@ -250,8 +224,7 @@ class UpdateScheduler {
 					{ logger: this.logger }
 				),
 			'chapters',
-			chapter,
-			options
+			chapter
 		)
 	}
 
@@ -259,17 +232,13 @@ class UpdateScheduler {
 	 * Walk one collection's staleness window in bounded `{ updatedAt: 1, _id: 1 }`
 	 * batches, updating every document via the per-document callback. Uses
 	 * parallel processing with per-region concurrency control when
-	 * USE_PARALLEL_SCHEDULER is enabled; otherwise processes sequentially with a
-	 * delay between requests. Honors the SCHEDULER_MAX_ITEMS cap by ending the
-	 * walk (the iterator stops when the batch callback returns `false`).
+	 * USE_PARALLEL_SCHEDULER is enabled. Both modes pace item starts and honor
+	 * SCHEDULER_MAX_ITEMS.
 	 */
 	private async runPaginatedUpdate(
 		label: string,
 		model: typeof AuthorModel | typeof BookModel | typeof ChapterModel,
-		processOne: (
-			doc: StaleDocumentWithRegion,
-			options: { withDelay: boolean }
-		) => Promise<ItemOutcome>
+		processOne: (doc: StaleDocumentWithRegion) => Promise<ItemOutcome>
 	): Promise<PassSummary> {
 		const config = getPerformanceConfig()
 		const batchSummary = this.createEmptySummary()
@@ -282,6 +251,18 @@ class UpdateScheduler {
 		// Per-region cap for the parallel dispatch; declared here so the
 		// post-walk summary (below the if/else) can log it for both modes.
 		const perRegionLimit = Math.min(config.SCHEDULER_CONCURRENCY, MAX_PER_REGION_CONCURRENCY)
+		let startGate = Promise.resolve()
+		let started = false
+		const waitForStart = () => {
+			// Serialize starts across regions and batches, not the work itself.
+			// Check cooldown after jitter in case an in-flight request was throttled.
+			startGate = startGate.then(async () => {
+				if (started) await jitteredSleep()
+				await sleepCooldown()
+				started = true
+			})
+			return startGate
+		}
 
 		if (!config.USE_PARALLEL_SCHEDULER) {
 			await this.processStaleDocs(model, async (docs) => {
@@ -293,7 +274,8 @@ class UpdateScheduler {
 					total += 1
 					batchSummary.regions[region] = (batchSummary.regions[region] ?? 0) + 1
 					try {
-						const outcome = await processOne(doc, { withDelay: true })
+						await waitForStart()
+						const outcome = await processOne(doc)
 						if (outcome === 'updated') {
 							updated += 1
 						} else {
@@ -342,7 +324,8 @@ class UpdateScheduler {
 						total += 1
 						batchSummary.regions[region] = (batchSummary.regions[region] ?? 0) + 1
 						try {
-							const outcome = await processOne(doc, { withDelay: false })
+							await waitForStart()
+							const outcome = await processOne(doc)
 							if (outcome === 'updated') {
 								updated += 1
 							} else {
@@ -391,8 +374,8 @@ class UpdateScheduler {
 	async updateAuthors(): Promise<PassSummary> {
 		this.logger.debug(NoticeUpdateScheduled('Authors'))
 		this.logMemoryUsage('authors:start')
-		const pass = await this.runPaginatedUpdate('Authors', AuthorModel, (author, options) =>
-			this.processAuthor(author, options)
+		const pass = await this.runPaginatedUpdate('Authors', AuthorModel, (author) =>
+			this.processAuthor(author)
 		)
 		this.logMemoryUsage('authors:complete')
 		return pass
@@ -405,9 +388,7 @@ class UpdateScheduler {
 	async updateBooks(): Promise<PassSummary> {
 		this.logger.debug(NoticeUpdateScheduled('Books'))
 		this.logMemoryUsage('books:start')
-		const pass = await this.runPaginatedUpdate('Books', BookModel, (book, options) =>
-			this.processBook(book, options)
-		)
+		const pass = await this.runPaginatedUpdate('Books', BookModel, (book) => this.processBook(book))
 		this.logMemoryUsage('books:complete')
 		return pass
 	}
@@ -419,8 +400,8 @@ class UpdateScheduler {
 	async updateChapters(): Promise<PassSummary> {
 		this.logger.debug(NoticeUpdateScheduled('Chapters'))
 		this.logMemoryUsage('chapters:start')
-		const pass = await this.runPaginatedUpdate('Chapters', ChapterModel, (chapter, options) =>
-			this.processChapter(chapter, options)
+		const pass = await this.runPaginatedUpdate('Chapters', ChapterModel, (chapter) =>
+			this.processChapter(chapter)
 		)
 		this.logMemoryUsage('chapters:complete')
 		return pass
