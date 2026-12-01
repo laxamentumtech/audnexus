@@ -953,4 +953,96 @@ describe('persistObservation genre preservation', () => {
 		expect(keptNarrators?.map((n) => n.name)).toEqual(narrators.map((n) => n.name))
 		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
 	})
+
+	test('strips validator-accepted malformed ASINs from a mixed valid/invalid narrator array in one pass, even when an earlier offender (invalid image) sorts first', async () => {
+		// Consumer-path coverage for the verified bulk offender: a Mongo-
+		// accepted legacy row whose `narrators` array mixes VALID narrators
+		// with elements whose OPTIONAL `asin` fails the validator (a
+		// string that `AsinSchema` rejects — e.g. a 9-digit number, a
+		// non-ASIN label, a number). The schema-backed pre-pass must strip
+		// ONLY those invalid `asin` leaves in one O(N) walk: the valid
+		// narrators and their valid ASINs survive UNCHANGED, the valid
+		// sibling `name` fields survive on every element, the array order
+		// is preserved, and no narrator is dropped.
+		//
+		// The stored row ALSO carries a legacy non-URL `image` — an EARLIER
+		// offender: `image` is declared before `narrators` in
+		// `ApiBookSchema`, so the image issue sorts FIRST in the Zod issue
+		// list. The pre-pass gate must scan the COMPLETE issue list (not
+		// just the first issue) to find the narrator-ASIN path, or the
+		// quadratic one-leaf-per-pass path would remain. After the pre-pass
+		// strips the narrator ASINs, the repair loop removes the invalid
+		// `image` leaf. The final projection must validate, carry no
+		// `image`, and retain every narrator with its valid ASIN intact.
+		const narrators = [
+			{ asin: 'B079LRSMNN', name: 'Valid ASIN Narrator' },
+			{ asin: '123456789', name: 'Nine Digit Narrator' },
+			{ asin: 'not-an-asin', name: 'Label Narrator' },
+			{ name: 'No ASIN Narrator' },
+			{ asin: 12345, name: 'Numeric ASIN Narrator' },
+			{ asin: 'B000000001', name: 'Second Valid Narrator' }
+		]
+		const stored = {
+			_id: bookId,
+			...validBook(),
+			image: 'legacy-non-url',
+			genres,
+			narrators
+		}
+		const { store } = clientWith({
+			currentBooks: [stored],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		// The incoming book is genre-less and omits `narrators` AND
+		// `image`: the effective write retains the stored narrators (so the
+		// merged projection carries the invalid `asin` leaves) and the
+		// stored invalid `image` (so the image issue is present and sorts
+		// before the narrator issues).
+		const incoming = { ...validBook({ title: 'Renamed Title' }) }
+		delete incoming.rating
+		delete incoming.image
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: incoming,
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		// Every narrator SURVIVES with its `name` intact and the array
+		// ORDER preserved — no narrator is dropped.
+		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+		const keptNarrators = result.data.narrators
+		expect(keptNarrators).toHaveLength(6)
+		expect(keptNarrators?.map((n) => n.name)).toEqual(narrators.map((n) => n.name))
+		// The VALID ASINs survive unchanged; the malformed ones are gone.
+		expect(keptNarrators?.[0]).toEqual({ asin: 'B079LRSMNN', name: 'Valid ASIN Narrator' })
+		expect(keptNarrators?.[1]).toEqual({ name: 'Nine Digit Narrator' })
+		expect(keptNarrators?.[2]).toEqual({ name: 'Label Narrator' })
+		expect(keptNarrators?.[3]).toEqual({ name: 'No ASIN Narrator' })
+		expect(keptNarrators?.[4]).toEqual({ name: 'Numeric ASIN Narrator' })
+		expect(keptNarrators?.[5]).toEqual({ asin: 'B000000001', name: 'Second Valid Narrator' })
+		// The early invalid `image` is repaired away by the loop (the
+		// pre-pass touches only narrator ASINs).
+		expect(result.data).not.toHaveProperty('image')
+		// The returned projection validates as a full ApiBook.
+		expect(ApiBookSchema.safeParse(result.data).success).toBe(true)
+	})
 })

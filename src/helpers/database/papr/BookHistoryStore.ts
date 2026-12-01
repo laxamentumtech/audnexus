@@ -30,7 +30,7 @@ import {
 } from '#config/bookHistory'
 import { DATABASE_INDEXES } from '#config/databaseIndexes'
 import type { ApiBook, ApiRatings } from '#config/types'
-import { ApiBookSchema, asin10Regex } from '#config/types'
+import { ApiBookSchema, asin10Regex, AsinSchema } from '#config/types'
 import { parseArtworkReference } from '#helpers/books/audible/BookObservation'
 import type { ComparisonResult } from '#helpers/books/BookHistoryComparison'
 import { compareBookObservation } from '#helpers/books/BookHistoryComparison'
@@ -793,6 +793,48 @@ export class BookHistoryStore {
 				}
 				delete fallback.ratingsBackfillSkip
 				let parsed = toApiBook(fallback)
+				// Schema-backed pre-pass for the one verified bulk offender:
+				// a legacy row whose Mongo-accepted `narrators` array carries
+				// an invalid OPTIONAL `asin` on many elements. The repair
+				// loop below deletes one leaf per pass and re-validates the
+				// FULL document each pass, so N malformed ASINs need O(N)
+				// whole-document parses and O(N) JSON.stringify snapshots.
+				// This pass strips every invalid `narrators[].asin` in ONE
+				// O(N) walk using the SAME `AsinSchema` the repair loop
+				// validates through (no second validation convention), then
+				// re-validates ONCE. Only the optional `asin` leaf is
+				// touched: every valid sibling field (the required `name`)
+				// and the array order are preserved, no narrator is dropped,
+				// and the loop below is unchanged for every other offender
+				// (a non-array `narrators` value, or no narrator-ASIN issue
+				// in the list, leaves the document exactly as-is). The gate
+				// scans the COMPLETE issue list, not just the first issue:
+				// an earlier offender (a persisted legacy non-URL `image`
+				// sorts before `narrators` in the schema) must not hide the
+				// narrator ASINs, or the quadratic path would remain.
+				if (parsed === null && Array.isArray(fallback.narrators)) {
+					const issues = ApiBookSchema.safeParse(fallback).error?.issues ?? []
+					const hasNarratorAsinIssue = issues.some(
+						(issue) =>
+							issue.path.length === 3 &&
+							issue.path[0] === 'narrators' &&
+							typeof issue.path[1] === 'number' &&
+							issue.path[2] === 'asin'
+					)
+					if (hasNarratorAsinIssue) {
+						for (const element of fallback.narrators) {
+							if (
+								typeof element === 'object' &&
+								element !== null &&
+								'asin' in element &&
+								!AsinSchema.safeParse(element.asin).success
+							) {
+								delete (element as Record<string, unknown>).asin
+							}
+						}
+						parsed = toApiBook(fallback)
+					}
+				}
 				// Drop schema-violating LEAVES one at a time and re-validate
 				// (a legacy non-URL `image` is the known offender). Bounded by
 				// PROGRESS, not a key count: keep looping while the projection
