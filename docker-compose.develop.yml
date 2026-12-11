@@ -94,7 +94,7 @@ services:
       start_period: ${STARTUP_GRACE_PERIOD:-30m}
 
   mongo:
-    image: ${MONGO_IMAGE:-mongo:7.0.45@sha256:8bb4442761a63a8dda452744082cdac9644b429807eb977b42324a63cef59ca4}
+    image: ${MONGO_IMAGE:-mongo:9.0.9@sha256:798193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5}
     restart: always
     command: ['mongod', '--wiredTigerCacheSizeGB', '${MONGO_WIREDTIGER_CACHE_GB:-1.0}']
     volumes:
