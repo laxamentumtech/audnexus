@@ -225,7 +225,7 @@ services:
       start_period: 10s
 
   traefik:
-    image: traefik:v3.7.8@sha256:4299bbed850421258fc5448c2e0e6ad350981d4d335a68de11b92448aedbefe5
+    image: traefik:v3.8.3@sha256:06107e29a84b949f5c194b49407c5d09370ebc7e43d4fb1ae2b4652231cf7fb7
     restart: always
     command:
       - '--providers.docker=true'
