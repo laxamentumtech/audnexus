@@ -23,9 +23,10 @@ import {
 	GENRES_API_POLICY,
 	GENRES_HTML_POLICY,
 	RELEASE_DATE_ISSUE_POLICY,
-	RELEASE_DATE_RELEASE_POLICY
+	RELEASE_DATE_RELEASE_POLICY,
+	TAGS_API_POLICY
 } from '#config/bookHistory'
-import type { ApiBook, ApiGenre, AudibleSeries, baseShape } from '#config/types'
+import type { ApiBook, ApiGenre, ApiTag, AudibleSeries, baseShape } from '#config/types'
 
 /**
  * The raw own product shape (base, pre-fallback), extended with the
@@ -99,6 +100,45 @@ export function canonicalGenres(genres: ApiGenre[]): JsonValue {
 	return result
 }
 
+/**
+ * Canonicalize history tags for comparison/storage only: deduplicate and
+ * sort the `(tagId, name, type)` tuples. Does not reorder the current
+ * public response.
+ */
+export function canonicalTags(tags: ApiTag[]): JsonValue {
+	const tuples = tags
+		.map((t) => ({
+			// JSON array: an unambiguous tuple key — the field values are
+			// arbitrary strings and a NUL-join can collide on NUL-bearing
+			// input, suppressing a legitimate revision.
+			key: JSON.stringify([t.tagId, t.name, t.type]),
+			tagId: t.tagId,
+			name: t.name,
+			type: t.type
+		}))
+		// Sort by the NUL-joined tuple so the order matches existing
+		// `tags:api:v1` baselines (a field-wise comparison orders
+		// NUL-bearing values differently and would false-revise an
+		// unchanged tag set on the first refresh after upgrade). Ties
+		// fall back to the collision-free JSON key, which also keeps
+		// deduplication stable.
+		.sort((a, b) => {
+			const left = [a.tagId, a.name, a.type].join('\u0000')
+			const right = [b.tagId, b.name, b.type].join('\u0000')
+			if (left !== right) return left < right ? -1 : 1
+			return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+		})
+	const seen = new Set<string>()
+	const result: JsonValue[] = []
+	for (const tuple of tuples) {
+		if (!seen.has(tuple.key)) {
+			seen.add(tuple.key)
+			result.push([tuple.tagId, tuple.name, tuple.type])
+		}
+	}
+	return result
+}
+
 /** Outcome of the mapper's series selection for a book-shaped product. */
 export type SeriesOutcome = 'unavailable' | 'selected' | 'absent' | 'failed'
 
@@ -115,6 +155,9 @@ export interface ObservationInputs {
 	copyrightYear: number | undefined
 	/** Nonempty mapped genres from the API path (empty when never mapped). */
 	apiGenres: ApiGenre[]
+	/** Mapped tags from the API path (`undefined` when the group was not
+	 * fetched; `[]` for an explicitly empty array). */
+	apiTags: ApiTag[] | undefined
 	/** Which classification inputs justified the derived literature type. */
 	literatureTypeJustified: boolean
 	/** Raw `series` key present on a book-shaped content type. */
@@ -133,6 +176,7 @@ export function buildFieldObservations(input: ObservationInputs): FieldObservati
 		product,
 		copyrightYear,
 		apiGenres,
+		apiTags,
 		literatureTypeJustified,
 		seriesKeyPresent,
 		seriesOutcome
@@ -214,6 +258,17 @@ export function buildFieldObservations(input: ObservationInputs): FieldObservati
 	// explicit "genres removed" observation — so no `ABSENT` is pushed here.
 	if (apiGenres.length > 0) {
 		push('genres', GENRES_API_POLICY, asValue(canonicalGenres(apiGenres)))
+	}
+
+	// Tags: same asymmetry as genres — `undefined` means the tags group
+	// was not fetched (evidence absent → omit, retain any old baseline),
+	// while `[]` is the explicit "no tags" state and is recorded ABSENT.
+	if (apiTags !== undefined) {
+		if (apiTags.length === 0) {
+			push('tags', TAGS_API_POLICY, ABSENT)
+		} else {
+			push('tags', TAGS_API_POLICY, asValue(canonicalTags(apiTags)))
+		}
 	}
 
 	if (literatureTypeJustified && book.literatureType) {
