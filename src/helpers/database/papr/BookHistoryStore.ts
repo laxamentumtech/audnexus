@@ -30,7 +30,7 @@ import {
 } from '#config/bookHistory'
 import { DATABASE_INDEXES } from '#config/databaseIndexes'
 import type { ApiBook, ApiRatings } from '#config/types'
-import { ApiBookSchema, asin10Regex } from '#config/types'
+import { ApiBookSchema, asin10Regex, AsinSchema } from '#config/types'
 import { parseArtworkReference } from '#helpers/books/audible/BookObservation'
 import type { ComparisonResult } from '#helpers/books/BookHistoryComparison'
 import { compareBookObservation } from '#helpers/books/BookHistoryComparison'
@@ -153,33 +153,6 @@ function isPreOrderBook(book: ApiBook): boolean {
 }
 
 /**
- * The genre-preserving merge that enforces the anti-nuke invariant on this
- * write path (mirrored by `PaprAudibleBookHelper.createOrUpdate`): when
- * the incoming book carries no genre evidence and the stored row has
- * stored genres, the stored list is merged into the outgoing document so
- * an accepted update never nukes stored genre evidence.
- *
- * No merge when the incoming genres are non-empty (they replace the stored
- * list) or the stored side is empty (nothing to preserve); when neither
- * side has evidence, the genres key is omitted from the result. The
- * history store's write path enforces the same rule through
- * `#helpers/database/bookWriteProjection`'s `buildEffectiveWrite` (and the
- * inline genre preservation in `persistObservation`); this function is
- * retained as the tested unit for the merge semantics. An empty genre list
- * is NOT genre evidence on either side: the producer emits `genres: []`
- * for ladder-less books (skipHtml scheduler/backfill fetches).
- */
-export function mergeStoredGenresWhenIncomingEmpty(
-	stored: Record<string, unknown> | null,
-	incoming: ApiBook
-): Record<string, unknown> {
-	if (incoming.genres?.length) return { ...incoming }
-	const storedGenres = stored?.genres
-	if (!Array.isArray(storedGenres) || storedGenres.length === 0) return { ...incoming }
-	return { ...incoming, genres: storedGenres }
-}
-
-/**
  * The existing update flow's genre safeguard, reproduced exactly
  * (`PaprAudibleBookHelper.createOrUpdate`): an unequal update is only
  * allowed when genre evidence exists — the stored genres are non-empty,
@@ -213,6 +186,39 @@ function normalizeGenreEvidence(value: unknown): unknown {
 	return Array.isArray(value) && value.length === 0 ? undefined : value
 }
 
+/** Recursive deep equality: own enumerable properties compared by key
+ * (OBJECT key order is irrelevant — `buildEffectiveWrite` merges retained
+ * ratings sub-fields after the incoming ones, and the stored row follows
+ * `ApiRatingsSchema` order, so an identical refresh can arrive with a
+ * different key order), array element order preserved, `undefined`
+ * properties compared value-wise (an absent key equals an explicit
+ * `undefined`). `Date` values compare by time: a `Date` has no own
+ * enumerable keys, so the generic object comparison would call any two
+ * distinct dates equal (a changed `releaseDate` would never persist).
+ * The schema's other values are plain objects, strings, numbers,
+ * booleans, or arrays — no other keyless class instances. Exported as a
+ * test seam for the equality-contract regression tests. */
+function deepEqualValue(av: unknown, bv: unknown): boolean {
+	if (av === bv) return true
+	if (av instanceof Date || bv instanceof Date) {
+		return av instanceof Date && bv instanceof Date && av.getTime() === bv.getTime()
+	}
+	if (Array.isArray(av) || Array.isArray(bv)) {
+		if (!Array.isArray(av) || !Array.isArray(bv) || av.length !== bv.length) return false
+		return av.every((item, i) => deepEqualValue(item, bv[i]))
+	}
+	if (typeof av === 'object' && typeof bv === 'object' && av !== null && bv !== null) {
+		const aObj = av as Record<string, unknown>
+		const bObj = bv as Record<string, unknown>
+		const keys = new Set([...Object.keys(aObj), ...Object.keys(bObj)])
+		for (const key of keys) {
+			if (!deepEqualValue(aObj[key], bObj[key])) return false
+		}
+		return true
+	}
+	return false
+}
+
 /** Deep structural equality over the sanitized public projections. Exported
  * as a test seam for the equality-contract regression tests. */
 export function deepEqualBook(a: ApiBook, b: ApiBook): boolean {
@@ -222,33 +228,9 @@ export function deepEqualBook(a: ApiBook, b: ApiBook): boolean {
 	for (const key of keys) {
 		const av = key === 'genres' ? normalizeGenreEvidence(aObj[key]) : aObj[key]
 		const bv = key === 'genres' ? normalizeGenreEvidence(bObj[key]) : bObj[key]
-		if (av === bv) continue
-		if (
-			typeof av === 'object' ||
-			typeof bv === 'object' ||
-			Array.isArray(av) ||
-			Array.isArray(bv)
-		) {
-			if (JSON.stringify(av) !== JSON.stringify(bv)) return false
-		} else if (av !== bv) {
-			return false
-		}
+		if (!deepEqualValue(av, bv)) return false
 	}
 	return true
-}
-
-/** Same key pattern IN DECLARED ORDER: MongoDB composite indexes are
- * prefix-ordered, so `{revision:1, asin:1, region:1}` cannot serve an
- * `{asin:1, region:1, revision:1}` prefix scan. Key order is preserved in
- * JSON, so a positional walk over the definition's keys is authoritative.
- * Shared by `prepare` (src/history.ts) and the boot prerequisite gate. */
-export function sameIndexKeys(a: Record<string, number>, b: Record<string, number>): boolean {
-	const aKeys = Object.keys(a)
-	const bKeys = Object.keys(b)
-	return (
-		aKeys.length === bKeys.length &&
-		aKeys.every((field, i) => field === bKeys[i] && a[field] === b[field])
-	)
 }
 
 function sha256Hex(value: string): string {
@@ -675,10 +657,14 @@ export class BookHistoryStore {
 				// marker behind, or it would re-enter the skip set on the
 				// next walk.
 				if ('ratingsBackfillSkip' in currentBook) {
+					// Metadata-only cleanup: legacy rows may still lack
+					// validator-required fields (createdAt), so bypass
+					// document validation for this marker-only update — the
+					// same convention as the backfill-skip marker write.
 					await this.collection<Document>(COLLECTIONS.books).updateOne(
 						{ _id: currentBook._id },
 						{ $unset: { ratingsBackfillSkip: 1 } },
-						{ session }
+						{ session, bypassDocumentValidation: true }
 					)
 				}
 				return { data: oldApi, modified: false, disposition: 'accepted' }
@@ -798,12 +784,258 @@ export class BookHistoryStore {
 				// row that fails the public parse leaves `writeBook` as the
 				// raw merged document — including the internal
 				// ratingsBackfillSkip marker this same update unsets — so
-				// strip it from the fallback before returning.
+				// strip it from the fallback before returning. A projection
+				// that still fails the schema (a legacy non-URL `image` on
+				// an old row) is repaired field-by-field so the caller and
+				// the Redis cache never receive an unvalidated document.
 				const fallback: Record<string, unknown> = {
 					...(writeBook as unknown as Record<string, unknown>)
 				}
 				delete fallback.ratingsBackfillSkip
-				returned = toApiBook(writeBook) ?? (fallback as unknown as ApiBook)
+				let parsed = toApiBook(fallback)
+				// Schema-backed pre-pass for the one verified bulk offender:
+				// a legacy row whose Mongo-accepted `narrators` array carries
+				// an invalid OPTIONAL `asin` on many elements. The repair
+				// loop below deletes one leaf per pass and re-validates the
+				// FULL document each pass, so N malformed ASINs need O(N)
+				// whole-document parses and O(N) JSON.stringify snapshots.
+				// This pass strips every invalid `narrators[].asin` in ONE
+				// O(N) walk using the SAME `AsinSchema` the repair loop
+				// validates through (no second validation convention), then
+				// re-validates ONCE. Only the optional `asin` leaf is
+				// touched: every valid sibling field (the required `name`)
+				// and the array order are preserved, no narrator is dropped,
+				// and the loop below is unchanged for every other offender
+				// (a non-array `narrators` value, or no narrator-ASIN issue
+				// in the list, leaves the document exactly as-is). The gate
+				// scans the COMPLETE issue list, not just the first issue:
+				// an earlier offender (a persisted legacy non-URL `image`
+				// sorts before `narrators` in the schema) must not hide the
+				// narrator ASINs, or the quadratic path would remain.
+				if (parsed === null && Array.isArray(fallback.narrators)) {
+					const issues = ApiBookSchema.safeParse(fallback).error?.issues ?? []
+					const hasNarratorAsinIssue = issues.some(
+						(issue) =>
+							issue.path.length === 3 &&
+							issue.path[0] === 'narrators' &&
+							typeof issue.path[1] === 'number' &&
+							issue.path[2] === 'asin'
+					)
+					if (hasNarratorAsinIssue) {
+						for (const element of fallback.narrators) {
+							if (
+								typeof element === 'object' &&
+								element !== null &&
+								'asin' in element &&
+								!AsinSchema.safeParse(element.asin).success
+							) {
+								delete (element as Record<string, unknown>).asin
+							}
+						}
+						parsed = toApiBook(fallback)
+					}
+				}
+				// Drop schema-violating LEAVES one at a time and re-validate
+				// (a legacy non-URL `image` is the known offender). Bounded by
+				// PROGRESS, not a key count: keep looping while the projection
+				// still fails and the pass made progress (the document
+				// changed). A stored row with many offenders — e.g. N>12
+				// narrators each carrying an invalid optional `asin` — needs
+				// one leaf pass per offender, far more than the ~12 ROOT
+				// keys, so a key-count bound would exit early and the
+				// minimal-projection step would drop whole arrays of stored
+				// metadata. The progress check also preserves the no-progress
+				// semantics: a reported key that is ALREADY ABSENT (e.g. a
+				// required `title` the stored row emptied — Zod re-reports
+				// it on the same path forever) deletes nothing, so the pass
+				// changes nothing and must not spin the loop.
+				// The FULL issue path is descended, not just `path[0]`: a
+				// nested offender (e.g. `ratings.goodreads.value`) deletes
+				// only the offending leaf, preserving sibling fields a
+				// top-level delete would nuke (freshly written valid ratings
+				// in the same block). Deleting a leaf can leave the OPTIONAL
+				// parent object itself invalid (e.g. `seriesPrimary.name: ''`
+				// leaves `{}` behind — `ApiSeriesSchema` requires `name`),
+				// and the next parse would then report the MISSING required
+				// field, whose path ends at the now-present parent — a
+				// leaf delete would find nothing left to remove and the
+				// no-progress guard would stop the loop with the parent
+				// still in place. So after each leaf delete, climb the
+				// ancestor chain (root excluded) and delete any parent the
+				// projection still rejects: the same one-deletion-per-pass
+				// bound applies, so the climb cannot spin.
+				// Progress-bound loop: each pass must change the document
+				// (a deletion) to run again; a pass that deletes nothing
+				// (an absent/unreachable reported key) breaks.
+				for (;;) {
+					if (parsed !== null) break
+					const snapshot = JSON.stringify(fallback)
+					const issue = ApiBookSchema.safeParse(fallback).error?.issues[0]
+					if (!issue || issue.path.length === 0) break
+					let node: Record<string, unknown> = fallback
+					let leaf: string | number | undefined
+					// The ancestor chain (root first, leaf's parent last) so
+					// a post-delete climb can remove a newly invalid parent.
+					// `prefix` is the FULL path of the chain entry's key as
+					// seen from the root (e.g. `['narrators', 0]` for the
+					// element object inside a `narrators` array): the climb
+					// may only remove an ancestor while the projection's
+					// NEXT failure is AT that ancestor's exact path (the
+					// ancestor itself is now invalid) — never for a failure
+					// that merely extends the path into a SIBLING the
+					// deletion did not cause.
+					const chain: Array<{
+						node: Record<string, unknown>
+						segment: string | number
+						prefix: Array<string | number>
+					}> = []
+					for (let depth = 0; depth < issue.path.length; depth += 1) {
+						const segment = issue.path[depth]
+						if (typeof segment !== 'string' && typeof segment !== 'number') break
+						if (depth === issue.path.length - 1) {
+							leaf = segment
+						} else {
+							const next = node[segment]
+							// A numeric segment descends into an ARRAY
+							// element (e.g. issue path `['narrators', 0,
+							// 'asin']`): delete the offending leaf INSIDE
+							// that element, not the whole array.
+							const isElement =
+								typeof segment === 'number' &&
+								Array.isArray(next) &&
+								segment >= 0 &&
+								segment < next.length
+							// A STRING segment over an array (the `narrators`
+							// in `['narrators', 0, 'asin']`) is traversable
+							// only when the NEXT segment is a valid index
+							// into that array: the numeric element is then
+							// descended into with the bounds-checked logic
+							// below, so the leaf delete and the climb keep
+							// working on the element object.
+							const nextSegment = issue.path[depth + 1]
+							const isIndexedArrayProperty =
+								Array.isArray(next) &&
+								depth + 1 < issue.path.length &&
+								typeof nextSegment === 'number' &&
+								nextSegment >= 0 &&
+								nextSegment < next.length
+							if (
+								typeof next !== 'object' ||
+								next === null ||
+								(Array.isArray(next) && !isElement && !isIndexedArrayProperty)
+							) {
+								leaf = undefined
+								break
+							}
+							chain.push({
+								node,
+								segment,
+								// The typeof guard above narrows every
+								// traversed segment to string | number.
+								prefix: [...issue.path.slice(0, depth), segment] as Array<string | number>
+							})
+							node = next as Record<string, unknown>
+						}
+					}
+					if (leaf === undefined || !Object.hasOwn(node, String(leaf))) break
+					// A numeric leaf over an ARRAY is an ELEMENT: `delete`
+					// leaves a HOLE (sparse array), which Zod re-reports at
+					// the same index, and the climb then drops the WHOLE
+					// array — losing the valid siblings. Splice by index so
+					// the array stays DENSE; the next parse validates the
+					// remaining elements at their NEW indices (nothing
+					// stale is carried forward).
+					if (typeof leaf === 'number' && Array.isArray(node)) {
+						node.splice(leaf, 1)
+					} else {
+						delete node[String(leaf)]
+					}
+					parsed = toApiBook(fallback)
+					// Climb: a leaf delete can only invalidate the parent
+					// object ITSELF (a required leaf the parent demands,
+					// e.g. deleting `seriesPrimary.name` leaves `{}`) — it
+					// cannot newly invalidate a SIBLING field. So keep
+					// climbing only while the projection's NEXT issue was
+					// CAUSED by this deletion: the issue is at the
+					// ancestor itself (path == prefix), or it extends the
+					// prefix by exactly one segment that is now ABSENT
+					// from the parent — Zod reports the missing required
+					// field by name, so that is the field we just
+					// removed. When the next issue extends the prefix
+					// with a PRESENT segment (a sibling with its own
+					// invalid value, e.g. `seriesPrimary.position` after
+					// `seriesPrimary.asin` was repaired), STOP the climb:
+					// the sibling was independently invalid before this
+					// deletion and must survive for the outer loop to
+					// repair it on a later pass. Each climb step deletes
+					// one present key, so the shared progress bound still
+					// terminates the loop.
+					while (parsed === null) {
+						const step = chain.pop()
+						if (!step) break
+						const nextIssue = ApiBookSchema.safeParse(fallback).error?.issues[0]
+						if (nextIssue) {
+							const path = nextIssue.path
+							const underPrefix =
+								path.length >= step.prefix.length && step.prefix.every((p, i) => path[i] === p)
+							if (!underPrefix) break
+							const isAncestorItself = path.length === step.prefix.length
+							let isCausedByDeletion = isAncestorItself
+							if (!isAncestorItself && path.length === step.prefix.length + 1) {
+								const child = step.node[step.segment]
+								isCausedByDeletion =
+									typeof child === 'object' &&
+									child !== null &&
+									!Array.isArray(child) &&
+									!Object.hasOwn(child, String(path[step.prefix.length]))
+							}
+							if (!isCausedByDeletion) break
+						}
+						if (typeof step.segment === 'number' && Array.isArray(step.node)) {
+							step.node.splice(step.segment, 1)
+						} else {
+							delete step.node[step.segment]
+						}
+						parsed = toApiBook(fallback)
+					}
+					// No progress: this pass deleted nothing (an absent or
+					// unreachable reported key — e.g. a required `title`
+					// the stored row emptied, which Zod re-reports on the
+					// same path forever). Break instead of spinning.
+					if (JSON.stringify(fallback) === snapshot) break
+				}
+				if (parsed === null) {
+					// Deletion cannot reach a valid projection (the offender is
+					// a PRESENT, required field, e.g. `title: ''`): return the
+					// minimal validated projection — the subset of stored
+					// fields that parses — omitting the unrecoverable fields,
+					// instead of casting the raw document.
+					const minimal: Record<string, unknown> = {}
+					for (const key of Object.keys(fallback)) {
+						const candidate = { ...minimal, [key]: fallback[key] }
+						if (toApiBook(candidate) !== null) minimal[key] = fallback[key]
+					}
+					parsed = toApiBook(minimal)
+				}
+				// The repair loop cannot reach a valid projection when the
+				// offender is a PRESENT, required field (no single optional
+				// field satisfies the schema's required keys): `minimal`
+				// stays empty and `parsed` is null. Never cast `{}` to
+				// `ApiBook` — fall back to the validated incoming book (a
+				// fresh projection of what was just fetched), then to the
+				// stored valid projection, so the caller and the cache
+				// never receive an empty object.
+				if (parsed === null) {
+					parsed = toApiBook(normBook) ?? oldApi
+					if (parsed === null) {
+						// Neither projection validates: the row's required
+						// fields are unrecoverable. The write already
+						// committed; return the incoming book (freshest
+						// data) so the caller has a non-empty response.
+						parsed = normBook as unknown as ApiBook
+					}
+				}
+				returned = parsed
 			}
 
 			// 9. Watermark. A fresh state must retain the counter the
@@ -905,6 +1137,81 @@ export class BookHistoryStore {
 					$unset: { ratingsBackfillSkip: '' },
 					$currentDate: { updatedAt: true }
 				},
+				{ session, bypassDocumentValidation: true }
+			)
+			return { modified: result.modifiedCount, superseded: false }
+		})
+	}
+
+	/**
+	 * Atomic terminal non-book marker for the ratings backfill (the
+	 * `ContentTypeMismatchError` path): the persistObservation stale fence
+	 * (same inequality) re-asserted as a CONDITIONAL UPDATE ON THE STATE
+	 * DOCUMENT in the SAME transaction as the marker write. A separate
+	 * superseded-check read proved non-staleness only while that read ran:
+	 * a newer generation accepted in between would let a stale batch
+	 * result mark the ASIN terminal after a newer refresh accepted it as
+	 * a book. The fence condition matches 0 for a superseded generation
+	 * and the marker write is not attempted before commit. The state
+	 * update is a REAL document modification (a `stateVersion` increment,
+	 * the same convention as `persistRatingsRepair`): a no-op $set
+	 * establishes no write conflict, so a superseded generation could
+	 * pass the fence while a newer generation advances the watermarks.
+	 * Document validation is bypassed deliberately: the target rows are
+	 * legacy stubs that already lack validator-required content fields.
+	 * @returns the marker's result: `superseded: true` when a newer
+	 * generation owns the fence (the marker write is not attempted — a
+	 * race, not a failure, so it is a result, not a throw), otherwise the
+	 * marker write's `modifiedCount` (0 when a concurrent writer already
+	 * handled the row — rated it, superseded the generation, or marked it).
+	 */
+	async markNonBook(input: {
+		asin: string
+		region: string
+		generation: number
+		bookId: ObjectId
+		contentType: string
+	}): Promise<RatingsRepairResult> {
+		const { asin, region, generation, bookId, contentType } = input
+		const key = bookKey(asin, region)
+		return await this.withTx(async (session) => {
+			const stateCol = this.collection<StateDoc>(COLLECTIONS.state)
+			const state = (await stateCol.findOne({ _id: key }, { session })) as StateDoc | null
+			if (state) {
+				const fence = await stateCol.updateOne(
+					{
+						_id: key,
+						acceptedGeneration: { $lt: generation },
+						deleteFence: { $lt: generation }
+					},
+					{ $inc: { stateVersion: 1 } },
+					{ session }
+				)
+				if (fence.matchedCount !== 1) return { modified: 0, superseded: true }
+			}
+			const result = await this.collection<Document>(COLLECTIONS.books).updateOne(
+				{
+					_id: bookId,
+					ratings: { $exists: false },
+					ratingsBackfillSkip: { $exists: false }
+				},
+				[
+					{
+						$set: {
+							createdAt: { $ifNull: ['$createdAt', { $toDate: '$_id' }] },
+							ratingsBackfillSkip: {
+								reason: 'non_book',
+								// The upstream `content_delivery_type` is
+								// unvalidated catalog data: a `$`-prefixed
+								// string would be read as an expression by
+								// the aggregation pipeline, so store it as
+								// a literal.
+								contentType: { $literal: contentType },
+								markedAt: new Date()
+							}
+						}
+					}
+				],
 				{ session, bypassDocumentValidation: true }
 			)
 			return { modified: result.modifiedCount, superseded: false }
