@@ -45,9 +45,10 @@ export interface SeriesRemovalEvidence {
  *   stored genres.
  * - `tags`: key present replaces (including explicit `[]`); key absent
  *   keeps stored.
- * - `ratings`: incoming absent keeps stored; incoming present retains only
- *   schema-valid stored optional blocks (Goodreads, performance, and story
- *   distributions).
+ * - `ratings`: incoming present retains only schema-valid stored optional
+ *   blocks (Goodreads, performance, and story distributions) for omitted
+ *   sub-fields; incoming absent keeps schema-valid stored blocks and drops
+ *   malformed ones. A malformed stored ratings parent is unset.
  * - `rating`: incoming omitted keeps stored; incoming present replaces.
  * - `seriesPrimary`/`seriesSecondary`: a field with explicit removal
  *   evidence is deleted and listed in `unset`; a field without removal
@@ -98,9 +99,15 @@ export function buildEffectiveWrite(
 	// identical refresh compares unequal and rewrites the same values.
 	// Only schema-valid stored blocks are retained; malformed legacy values
 	// must not poison an otherwise valid incoming ratings object.
+	const storedRatingsValue = stored?.ratings
+	const storedRatings =
+		storedRatingsValue &&
+		typeof storedRatingsValue === 'object' &&
+		!Array.isArray(storedRatingsValue)
+			? (storedRatingsValue as Record<string, unknown>)
+			: undefined
 	if (defined.ratings !== undefined) {
 		const incomingRatings = defined.ratings as Record<string, unknown>
-		const storedRatings = stored?.ratings as Record<string, unknown> | undefined
 		if (storedRatings) {
 			const retained: Record<string, unknown> = {}
 			for (const field of ['goodreads', 'performanceDistribution', 'storyDistribution'] as const) {
@@ -117,6 +124,23 @@ export function buildEffectiveWrite(
 				effective.ratings = { ...incomingRatings, ...retained }
 			}
 		}
+	} else if (storedRatings) {
+		const sanitized: Record<string, unknown> = { ...storedRatings }
+		let changed = false
+		for (const field of ['goodreads', 'performanceDistribution', 'storyDistribution'] as const) {
+			const storedValue = sanitized[field]
+			if (
+				storedValue !== undefined &&
+				!optionalRatingSchemas[field].safeParse(storedValue).success
+			) {
+				delete sanitized[field]
+				changed = true
+			}
+		}
+		if (changed) effective.ratings = sanitized
+	} else if (storedRatingsValue !== undefined) {
+		if ('ratings' in effective) unset.push('ratings')
+		delete effective.ratings
 	}
 
 	// Series: per-field explicit removal evidence deletes and unsets only

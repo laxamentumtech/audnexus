@@ -209,4 +209,32 @@ describe('buildEffectiveWrite optional ratings validation', () => {
 		)
 		expect(book.ratings).not.toHaveProperty('goodreads')
 	})
+
+	test('drops malformed stored optional blocks when incoming ratings are absent', () => {
+		const { book } = buildEffectiveWrite(
+			stored({
+				ratings: {
+					...storedRatings,
+					goodreads,
+					performanceDistribution: null,
+					storyDistribution: { five: 1 }
+				}
+			}),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book.ratings).toEqual({ ...storedRatings, goodreads })
+		expect(book.ratings).not.toHaveProperty('performanceDistribution')
+		expect(book.ratings).not.toHaveProperty('storyDistribution')
+	})
+
+	test('unsets a malformed stored ratings parent when incoming ratings are absent', () => {
+		const { book, unset } = buildEffectiveWrite(
+			stored({ ratings: null }),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book).not.toHaveProperty('ratings')
+		expect(unset).toContain('ratings')
+	})
 })
