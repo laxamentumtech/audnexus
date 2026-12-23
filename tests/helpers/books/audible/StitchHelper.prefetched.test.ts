@@ -63,4 +63,30 @@ describe('StitchHelper prefetched product', () => {
 		expect(observation).toBeDefined()
 		expect(observation?.apiReceivedAt).toEqual(receivedAt)
 	})
+
+	test('reuses one prefetched product across rows without mutating it', async () => {
+		const receivedAt = new Date('2026-11-14T12:00:00Z')
+		const prefetched = {
+			product: deepCopy((apiResponse as AudibleProduct).product),
+			responseGroups: ['category_ladders', 'rating', 'product_desc'],
+			receivedAt
+		}
+		const originalLadders = JSON.stringify(prefetched.product.category_ladders)
+
+		const first = await new StitchHelper('B079LRSMNN', 'us', {
+			captureHistory: true,
+			skipHtml: true,
+			prefetched
+		}).process()
+		const second = await new StitchHelper('B079LRSMNN', 'us', {
+			captureHistory: true,
+			skipHtml: true,
+			prefetched
+		}).process()
+
+		expect(JSON.stringify(prefetched.product.category_ladders)).toBe(originalLadders)
+		expect(first.genres).toEqual(second.genres)
+		expect(first.literatureType).toBe(second.literatureType)
+		expect(mockFetch.mock.calls).toHaveLength(0)
+	})
 })
