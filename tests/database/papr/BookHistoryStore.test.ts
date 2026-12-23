@@ -30,7 +30,9 @@ for (const def of DATABASE_INDEXES.filter((index) => index.requiredBy.includes('
 		name: def.name,
 		key: { ...def.keys },
 		...(def.options.unique === true ? { unique: true } : {}),
-		...(def.options.partialFilterExpression ? { partialFilterExpression: def.options.partialFilterExpression } : {})
+		...(def.options.partialFilterExpression
+			? { partialFilterExpression: def.options.partialFilterExpression }
+			: {})
 	})
 }
 
@@ -46,7 +48,10 @@ interface MongoShape {
 			findOne(filter: object, opts?: object): Promise<unknown>
 			updateOne(filter: object, update: object, opts?: object): Promise<unknown>
 			countDocuments(filter: object, opts?: object): Promise<number>
-			find(filter: object, opts?: object): {
+			find(
+				filter: object,
+				opts?: object
+			): {
 				sort(spec: object): { limit(n: number): { toArray(): Promise<unknown[]> } }
 				limit(n: number): { sort(spec: object): { toArray(): Promise<unknown[]> } }
 				toArray(): Promise<unknown[]>
@@ -116,7 +121,7 @@ function clientWith(options: {
 				deleteOne: async () => ({}),
 				findOne: async (filter: object) => {
 					if (collectionName === 'book_history_states') calls.stateFindOne.push(filter)
-					return collectionName === 'book_history_states' ? options.stateDoc ?? null : null
+					return collectionName === 'book_history_states' ? (options.stateDoc ?? null) : null
 				},
 				updateOne: async (filter: object, update: object, opts?: object) => {
 					if (collectionName === 'books') {
@@ -144,8 +149,7 @@ function clientWith(options: {
 			})
 		}),
 		startSession: async () => ({
-			withTransaction: async (fn: (session: { db: () => never }) => Promise<unknown>) =>
-				fn({}),
+			withTransaction: async (fn: (session: { db: () => never }) => Promise<unknown>) => fn({}),
 			endSession: async () => {}
 		})
 	}
@@ -154,7 +158,11 @@ function clientWith(options: {
 }
 
 /** Force one prepared index definition to mismatch the store's comparison. */
-function mutateIndex(collection: string, name: string, mutate: (idx: IndexDoc) => void): Record<string, IndexDoc[]> {
+function mutateIndex(
+	collection: string,
+	name: string,
+	mutate: (idx: IndexDoc) => void
+): Record<string, IndexDoc[]> {
 	const indexes: Record<string, IndexDoc[]> = {}
 	for (const [col, docs] of Object.entries(preparedIndexes)) {
 		indexes[col] = docs.map((idx) => {
@@ -194,7 +202,9 @@ describe('assertHistoryPrerequisites', () => {
 	})
 
 	test('adopts equivalent production book lookup names', async () => {
-		const indexes = mutateIndex('books', 'history_book_lookup', (idx) => { idx.name = 'asin_1_region_1' })
+		const indexes = mutateIndex('books', 'history_book_lookup', (idx) => {
+			idx.name = 'asin_1_region_1'
+		})
 		const { store } = clientWith({ indexes })
 		await expect(store.assertHistoryPrerequisites()).resolves.toBeUndefined()
 	})
@@ -633,6 +643,250 @@ describe('persistObservation genre preservation', () => {
 		// The stored projection that never validated is not what the
 		// write carries: the returned data is the merged projection.
 		expect(result.data).toMatchObject({ title: 'Renamed Title', genres })
+	})
+
+	test('repairs stored null genres with an incoming empty genres list', async () => {
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			genres: null
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title', genres: [] }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+		}
+		expect(update.$set.genres).toEqual([])
+		expect(result.data.genres).toEqual([])
+	})
+
+	test('replaces invalid stored genre arrays with an incoming empty genres list', async () => {
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			genres: [{ asin: 'bad', name: 'Fiction', type: 'genre' }]
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title', genres: [] }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+		}
+		expect(update.$set.genres).toEqual([])
+		expect(result.data.genres).toEqual([])
+	})
+
+	test('drops malformed stored optional ratings while keeping incoming ratings', async () => {
+		const distribution = { five: 1, four: 2, three: 3, two: 4, one: 5 }
+		const incomingRatings = {
+			value: '4.6',
+			numRatings: 11,
+			numReviews: 2,
+			distribution
+		}
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			ratings: {
+				value: '4.5',
+				numRatings: 10,
+				numReviews: 1,
+				distribution,
+				performanceDistribution: null,
+				storyDistribution: { five: 1 },
+				goodreads: null
+			}
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title', ratings: incomingRatings }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+		}
+		expect(update.$set.ratings).toEqual(incomingRatings)
+		expect(result.data.ratings).toEqual(incomingRatings)
+	})
+
+	test('drops malformed stored optional ratings when incoming book omits ratings', async () => {
+		const distribution = { five: 1, four: 2, three: 3, two: 4, one: 5 }
+		const storedRatings = {
+			value: '4.5',
+			numRatings: 10,
+			numReviews: 1,
+			distribution
+		}
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			ratings: {
+				...storedRatings,
+				goodreads: null,
+				performanceDistribution: null,
+				storyDistribution: { five: 1 }
+			}
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title' }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+		}
+		expect(update.$set.ratings).toEqual(storedRatings)
+		expect(result.data.ratings).toEqual(storedRatings)
+	})
+
+	test('unsets a schema-invalid stored ratings object when incoming book omits ratings', async () => {
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			ratings: {
+				value: null,
+				numRatings: 10,
+				numReviews: 1,
+				distribution: { five: 1, four: 2, three: 3, two: 4, one: 5 }
+			}
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title' }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+			$unset: Record<string, unknown>
+		}
+		expect(update.$set).not.toHaveProperty('ratings')
+		expect(update.$unset).toHaveProperty('ratings')
+		expect(result.data).not.toHaveProperty('ratings')
 	})
 
 	test('removes an optional parent left invalid by a nested leaf delete in the fallback repair', async () => {
