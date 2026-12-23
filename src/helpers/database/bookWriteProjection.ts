@@ -5,7 +5,12 @@
 // so a row and its response never drift.
 
 import type { ApiBook } from '#config/types'
-import { ApiGenreSchema, ApiGoodreadsSchema, ApiRatingDistributionSchema } from '#config/types'
+import {
+	ApiGenreSchema,
+	ApiGoodreadsSchema,
+	ApiRatingDistributionSchema,
+	ApiRatingsSchema
+} from '#config/types'
 
 /** The series fields a persistence path may clear on explicit removal. */
 export const SERIES_FIELDS = ['seriesPrimary', 'seriesSecondary'] as const
@@ -137,7 +142,12 @@ export function buildEffectiveWrite(
 				changed = true
 			}
 		}
-		if (changed) effective.ratings = sanitized
+		if (ApiRatingsSchema.safeParse(sanitized).success) {
+			if (changed) effective.ratings = sanitized
+		} else {
+			if ('ratings' in effective) unset.push('ratings')
+			delete effective.ratings
+		}
 	} else if (storedRatingsValue !== undefined) {
 		if ('ratings' in effective) unset.push('ratings')
 		delete effective.ratings

@@ -237,4 +237,14 @@ describe('buildEffectiveWrite optional ratings validation', () => {
 		expect(book).not.toHaveProperty('ratings')
 		expect(unset).toContain('ratings')
 	})
+
+	test('unsets a schema-invalid stored ratings object when incoming ratings are absent', () => {
+		const { book, unset } = buildEffectiveWrite(
+			stored({ ratings: { ...storedRatings, value: null } }),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book).not.toHaveProperty('ratings')
+		expect(unset).toContain('ratings')
+	})
 })

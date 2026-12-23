@@ -840,6 +840,55 @@ describe('persistObservation genre preservation', () => {
 		expect(result.data.ratings).toEqual(storedRatings)
 	})
 
+	test('unsets a schema-invalid stored ratings object when incoming book omits ratings', async () => {
+		const storedRow = {
+			_id: bookId,
+			...validBook(),
+			ratings: {
+				value: null,
+				numRatings: 10,
+				numReviews: 1,
+				distribution: { five: 1, four: 2, three: 3, two: 4, one: 5 }
+			}
+		}
+		const { store, calls } = clientWith({
+			currentBooks: [storedRow],
+			booksCount: (filter: object) =>
+				JSON.stringify(filter) === JSON.stringify({ asin, region }) ? 1 : 0
+		})
+		const now = new Date('2026-11-16T00:00:00.000Z')
+		const result = await store.persistObservation({
+			asin,
+			region,
+			generation: 3,
+			book: validBook({ title: 'Renamed Title' }),
+			observation: {
+				observedAt: now,
+				apiReceivedAt: now,
+				responseGroups: ['product_desc'],
+				requestedRenditions: ['default'],
+				fields: [
+					{
+						field: 'title',
+						policy: 'editorial:title:v1',
+						value: { state: 'value', value: 'Renamed Title' },
+						source: 'audible_api'
+					}
+				],
+				artwork: []
+			}
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(calls.booksUpdateOne).toHaveLength(1)
+		const update = calls.booksUpdateOne[0].update as {
+			$set: Record<string, unknown>
+			$unset: Record<string, unknown>
+		}
+		expect(update.$set).not.toHaveProperty('ratings')
+		expect(update.$unset).toHaveProperty('ratings')
+		expect(result.data).not.toHaveProperty('ratings')
+	})
+
 	test('removes an optional parent left invalid by a nested leaf delete in the fallback repair', async () => {
 		// Regression: the fallback repair loop deleted only the PRECISE
 		// failing leaf. For a legacy row whose required NESTED leaf is
