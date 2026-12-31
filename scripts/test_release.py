@@ -164,14 +164,18 @@ class LocalGitHub(release.Repository):
             return ''
         if len(args) >= 5 and args[:3] == ('gh', 'release', 'upload'):
             tag, path_spec = args[3], args[4]
-            name, _, label = path_spec.partition('#')
-            name = name.rsplit('/', 1)[-1]  # gh release upload names assets by basename
+            path, _, label = path_spec.partition('#')
+            file = Path(path)
+            if not file.is_absolute():
+                file = self.root / path
+            name = file.name
             self.upload_commands.append(args)
             if not any(record['tag_name'] == tag for record in self.releases):
                 raise release.ReleaseError(f'gh release upload: no release {tag}')
-            payload = (self.root / 'docs' / DOCS_NAME).read_bytes()
+            payload = file.read_bytes()
             self.assets.append({'id': len(self.assets) + 1, 'name': name, 'payload': payload,
-                                'label': label})
+                                'label': label,
+                                'digest': 'sha256:' + hashlib.sha256(payload).hexdigest()})
             return ''
         if len(args) >= 4 and args[:4] == ('gh', 'workflow', 'run', 'deploy-docs.yml'):
             fields = {}
@@ -431,7 +435,7 @@ class ReleaseBehavior(unittest.TestCase):
         self.assertTrue(record['draft'])
         # The draft-aware asset lookup sees the (assetless) draft; absent tags
         # (not even a draft) fail closed.
-        self.assertIsNone(release.release_assets(self.repo, 'v1.1.0'))
+        self.assertEqual(release.release_assets(self.repo, 'v1.1.0'), (None, None))
         with self.assertRaisesRegex(release.ReleaseError, 'no source-bound release record'):
             release.release_assets(self.repo, 'v0.0.1')
 
@@ -832,6 +836,22 @@ class DocsAssetRepository(release.Repository):
 
     def run(self, *args, ok=(0,)):
         self.writes.append(args)
+        if args[:3] == ('gh', 'release', 'upload'):
+            path_spec = args[4]
+            path, _, label = path_spec.partition('#')
+            file = Path(path)
+            if not file.is_absolute():
+                file = self.root / path
+            payload = file.read_bytes()
+            self.assets.append({
+                'id': max((asset['id'] for asset in self.assets), default=0) + 1,
+                'name': file.name,
+                'label': label,
+                'payload': payload,
+                'digest': 'sha256:' + hashlib.sha256(payload).hexdigest(),
+                'browser_download_url': 'https://example.invalid/' + file.name,
+            })
+            return ''
         raise AssertionError(f'Unexpected release write: {args}')
 
 
@@ -866,7 +886,7 @@ class DocsAssetProvenance(unittest.TestCase):
         self.assertEqual(repo.writes, [])
         # The recorded remote digest proves the bytes; no download is needed.
         with self.assertRaisesRegex(release.ReleaseError, 'bound to another source'):
-            release.verify_docs_asset(repo, repo.assets[0], repo.source, 'v1.2.0', built)
+            release.verify_docs_asset(repo, repo.assets[0], None, repo.source, 'v1.2.0', built)
         self.assertEqual(repo.downloads, 0)
 
     def test_conflicting_version_rejects_before_upload(self):
@@ -885,14 +905,67 @@ class DocsAssetProvenance(unittest.TestCase):
         self.assertEqual(repo.writes, [])
         self.assertEqual(repo.downloads, 0)
 
-    def test_unlabeled_matching_bytes_get_labeled(self):
+    def test_unlabeled_matching_bytes_get_provenance_and_display_label(self):
         built = hashlib.sha256(self.payload).hexdigest()
         repo = self.repo_with([self.asset(label=None)])
         release.publish_docs_asset(repo, repo.source, 'v1.2.0')
-        self.assertEqual(repo.assets[0]['label'],
-                         release.docs_label(repo.source, 'v1.2.0', built))
-        self.assertEqual(repo.api_writes,
-                         [('PATCH', {'label': release.docs_label(repo.source, 'v1.2.0', built)})])
+        self.assertEqual(len(repo.assets), 2)
+        docs = next(asset for asset in repo.assets if asset['name'] == DOCS_NAME)
+        provenance = next(asset for asset in repo.assets if asset['name'] == release.DOCS_PROVENANCE_ASSET)
+        self.assertEqual(docs['label'], DOCS_NAME)
+        self.assertEqual(provenance['label'], release.DOCS_PROVENANCE_ASSET)
+        self.assertEqual(provenance['payload'],
+                         (release.docs_label(repo.source, 'v1.2.0', built) + '\n').encode())
+        self.assertEqual(repo.api_writes, [('PATCH', {'label': DOCS_NAME})])
+
+    def test_fresh_upload_shows_filename_and_keeps_provenance(self):
+        built = hashlib.sha256(self.payload).hexdigest()
+        repo = self.repo_with([])
+        release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual([asset['name'] for asset in repo.assets],
+                         [DOCS_NAME, release.DOCS_PROVENANCE_ASSET])
+        docs, provenance = repo.assets
+        self.assertEqual(docs['label'], DOCS_NAME)
+        self.assertEqual(provenance['label'], release.DOCS_PROVENANCE_ASSET)
+        self.assertEqual(provenance['payload'],
+                         (release.docs_label(repo.source, 'v1.2.0', built) + '\n').encode())
+        self.assertEqual(repo.api_writes, [])
+        # A repeat run verifies the same assets without writing anything.
+        writes = len(repo.writes)
+        api_writes = len(repo.api_writes)
+        release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual(len(repo.writes), writes)
+        self.assertEqual(len(repo.api_writes), api_writes)
+
+    def test_legacy_provenance_label_migrates_to_sidecar(self):
+        built = hashlib.sha256(self.payload).hexdigest()
+        repo = self.repo_with([self.asset(label=release.docs_label(DocsAssetRepository.source, 'v1.2.0', built),
+                                          digest=f'sha256:{built}')])
+        release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual(repo.assets[0]['label'], DOCS_NAME)
+        self.assertEqual(repo.assets[1]['name'], release.DOCS_PROVENANCE_ASSET)
+        self.assertEqual(repo.assets[1]['payload'],
+                         (release.docs_label(repo.source, 'v1.2.0', built) + '\n').encode())
+        self.assertEqual(repo.api_writes, [('PATCH', {'label': DOCS_NAME})])
+        release.verify_release_docs(repo, 'v1.2.0', repo.source)
+
+    def test_conflicting_provenance_sidecar_fails_closed_without_label_change(self):
+        built = hashlib.sha256(self.payload).hexdigest()
+        repo = self.repo_with([
+            self.asset(label=DOCS_NAME, digest=f'sha256:{built}'),
+            {'id': 8, 'name': release.DOCS_PROVENANCE_ASSET, 'label': release.DOCS_PROVENANCE_ASSET,
+             'payload': b'source=stale version=v1.2.0 sha256=stale\n'},
+        ])
+        with self.assertRaisesRegex(release.ReleaseError, 'provenance differs'):
+            release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual(repo.writes, [])
+        self.assertEqual(repo.api_writes, [])
+
+    def test_verify_release_docs_requires_provenance(self):
+        built = hashlib.sha256(self.payload).hexdigest()
+        repo = self.repo_with([self.asset(label=DOCS_NAME, digest=f'sha256:{built}')])
+        with self.assertRaisesRegex(release.ReleaseError, 'provenance is missing'):
+            release.verify_release_docs(repo, 'v1.2.0', repo.source)
 
     def test_byte_mismatch_downloads_and_fails_closed(self):
         built = hashlib.sha256(self.payload).hexdigest()
@@ -907,7 +980,7 @@ class DocsAssetProvenance(unittest.TestCase):
     def test_unrecognized_label_shape_rejects(self):
         built = hashlib.sha256(self.payload).hexdigest()
         repo = self.repo_with([self.asset(label=f'source={DocsAssetRepository.source} version=v1.2.0 sha256={built} ')])
-        with self.assertRaisesRegex(release.ReleaseError, 'provenance'):
+        with self.assertRaisesRegex(release.ReleaseError, 'Unrecognized docs asset label'):
             release.publish_docs_asset(repo, repo.source, 'v1.2.0')
 
 
@@ -1159,7 +1232,7 @@ def main():
             if asset is None:
                 fatal("HTTP 404: Not Found", 404)
             if "octet-stream" in header:
-                sys.stdout.buffer.write(bytes.fromhex(asset["digest"][7:]))
+                sys.stdout.buffer.write(bytes.fromhex(asset["payload"]))
                 save()
                 return
             if method in ("POST", "PATCH"):
@@ -1208,6 +1281,7 @@ def main():
         name = Path(file_path).name
         asset = {"id": store["next_asset_id"], "name": name, "label": label,
                  "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                 "payload": data.hex(),
                  "browser_download_url": "https://github.com/%s/releases/download/%s/%s"
                                          % (repo, tag, name)}
         record.setdefault("assets", []).append(asset)
@@ -1392,9 +1466,14 @@ class LocalLifecycleSubprocessSmoke(unittest.TestCase):
         self.assertIn('Published immutable release docs', result.stdout)
         draft = next(r for r in self.store()['releases'] if r['tag_name'] == 'v1.1.0')
         self.assertTrue(draft['draft'])
-        asset = draft['assets'][0]
-        self.assertEqual(asset['digest'], f'sha256:{self.built}')
-        self.assertIn(f'source={featured}', asset['label'])
+        docs = next(asset for asset in draft['assets'] if asset['name'] == 'index.html')
+        provenance = next(asset for asset in draft['assets']
+                          if asset['name'] == 'index.html.provenance')
+        self.assertEqual(docs['digest'], f'sha256:{self.built}')
+        self.assertEqual(docs['label'], 'index.html')
+        self.assertEqual(provenance['label'], 'index.html.provenance')
+        self.assertEqual(bytes.fromhex(provenance['payload']),
+                         (release.docs_label(featured, 'v1.1.0', self.built) + '\n').encode())
         # Changed bytes are refused; the immutable asset is untouched.
         (self.checkout / 'docs' / 'index.html').write_bytes(b'<!doctype html>changed')
         self.run_cli('docs-asset', '--source', featured, '--version', 'v1.1.0', expect=1)
@@ -1405,13 +1484,15 @@ class LocalLifecycleSubprocessSmoke(unittest.TestCase):
         result = self.run_cli('docs-asset', '--source', featured, '--version', 'v1.1.0')
         self.assertIn('Verified immutable release docs', result.stdout)
         # Re-read the release from the store: the idempotent run left exactly
-        # one asset, and the whole lifecycle performed exactly one upload.
+        # the docs asset and its provenance sidecar, and the whole lifecycle
+        # performed exactly those two uploads.
         reread = next(r for r in self.store()['releases'] if r['tag_name'] == 'v1.1.0')
-        self.assertEqual(len(reread['assets']), 1)
+        self.assertEqual(len(reread['assets']), 2)
         uploads = [entry for entry in self.log() if entry[:2] == ['release', 'upload']]
-        self.assertEqual(len(uploads), 1)
-        # Log entry: ['release', 'upload', tag, 'docs/index.html#label', ...]
-        self.assertIn(f'source={featured}', uploads[0][3])
+        self.assertEqual(len(uploads), 2)
+        # The docs asset displays its file name; provenance lives in the sidecar.
+        self.assertEqual(uploads[0][3], 'docs/index.html#index.html')
+        self.assertTrue(uploads[1][3].endswith('index.html.provenance#index.html.provenance'))
         # Publish: no higher published stable -> GitHub Latest advances.
         self.run_cli('release', '--tag', 'v1.1.0', '--source', featured, '--publish')
         published = next(r for r in self.store()['releases'] if r['tag_name'] == 'v1.1.0')
