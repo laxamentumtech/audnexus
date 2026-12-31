@@ -334,11 +334,16 @@ Release documentation assets display their `index.html` file name, with provenan
 ```sh
 git checkout <source-sha>
 bun install --frozen-lockfile
+DOCS_REF=refs/tags/<version> \
+DOCS_SOURCE=<source-sha> \
+DOCS_EXPECTED_SOURCE=<source-sha> \
+DOCS_VERSION=<version> \
+bun scripts/stamp-docs-version.ts
 bun run build-docs
-python3 /path/to/current-checkout/scripts/release.py docs-asset --source <source-sha> --version vX.Y.Z
+python3 /path/to/current-checkout/scripts/release.py docs-asset --source <source-sha> --version <version>
 ```
 
-Use the current checkout's `scripts/release.py` rather than the release source's copy so the migration logic runs. The command uploads the provenance sidecar first, then replaces the legacy label with `index.html`.
+Use the current checkout's `scripts/release.py` rather than the release source's copy so the migration logic runs. The stamp step matches the release workflow's documentation identity so the rebuilt `docs/index.html` digest matches the published asset; `docs-asset` keeps that digest check. The command uploads the provenance sidecar first, then replaces the legacy label with `index.html`.
 
 ## Built with
 
