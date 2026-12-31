@@ -805,6 +805,7 @@ class DocsAssetRepository(release.Repository):
         self.writes = []
         self.api_writes = []
         self.downloads = 0
+        self.upload_failures = 0
 
     def repository(self):
         return 'example/m4b-merge'
@@ -837,6 +838,9 @@ class DocsAssetRepository(release.Repository):
     def run(self, *args, ok=(0,)):
         self.writes.append(args)
         if args[:3] == ('gh', 'release', 'upload'):
+            if self.upload_failures:
+                self.upload_failures -= 1
+                raise release.ReleaseError('simulated release upload failure')
             path_spec = args[4]
             path, _, label = path_spec.partition('#')
             file = Path(path)
@@ -948,6 +952,25 @@ class DocsAssetProvenance(unittest.TestCase):
                          (release.docs_label(repo.source, 'v1.2.0', built) + '\n').encode())
         self.assertEqual(repo.api_writes, [('PATCH', {'label': DOCS_NAME})])
         release.verify_release_docs(repo, 'v1.2.0', repo.source)
+
+    def test_failed_sidecar_upload_preserves_legacy_label_until_retry(self):
+        built = hashlib.sha256(self.payload).hexdigest()
+        legacy = release.docs_label(DocsAssetRepository.source, 'v1.2.0', built)
+        repo = self.repo_with([self.asset(label=legacy, digest=f'sha256:{built}')])
+        repo.upload_failures = 1
+        with self.assertRaisesRegex(release.ReleaseError, 'provenance upload'):
+            release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual(len(repo.assets), 1)
+        self.assertEqual(repo.assets[0]['label'], legacy)
+        self.assertEqual(repo.api_writes, [])
+        # Retry records the sidecar before replacing the legacy label.
+        release.publish_docs_asset(repo, repo.source, 'v1.2.0')
+        self.assertEqual(len(repo.assets), 2)
+        self.assertEqual(repo.assets[0]['label'], DOCS_NAME)
+        self.assertEqual(repo.assets[1]['name'], release.DOCS_PROVENANCE_ASSET)
+        self.assertEqual(repo.assets[1]['payload'],
+                         (release.docs_label(repo.source, 'v1.2.0', built) + '\n').encode())
+        self.assertEqual(repo.api_writes, [('PATCH', {'label': DOCS_NAME})])
 
     def test_conflicting_provenance_sidecar_fails_closed_without_label_change(self):
         built = hashlib.sha256(self.payload).hexdigest()

@@ -329,6 +329,17 @@ The default test command writes coverage to `coverage/`. `bun run test:indexes` 
 
 To generate HTML from the checked-in OpenAPI source, run `bun run build-docs`. This writes `docs/index.html`. The checked-in HTML and spec carry an older version label, so use the [live API reference](https://audnex.us/) or a release's documentation asset for published docs.
 
+Release documentation assets display their `index.html` file name, with provenance (`source=... version=... sha256=...`) stored in an `index.html.provenance` sidecar asset. To migrate an older release whose provenance is still in the `index.html` label, build its docs in a checkout of the release source and run the current checkout's `docs-asset` command with that release checkout as the working directory:
+
+```sh
+git checkout <source-sha>
+bun install --frozen-lockfile
+bun run build-docs
+python3 /path/to/current-checkout/scripts/release.py docs-asset --source <source-sha> --version vX.Y.Z
+```
+
+Use the current checkout's `scripts/release.py` rather than the release source's copy so the migration logic runs. The command uploads the provenance sidecar first, then replaces the legacy label with `index.html`.
+
 ## Built with
 
 Audnexus uses [Fastify](https://www.fastify.io/) for HTTP, [Bun](https://bun.sh/) as its runtime, [MongoDB](https://www.mongodb.com/) and [Papr](https://github.com/plexinc/papr) for data storage, and [Redis](https://redis.io/) for control state and optional caching. [BullMQ](https://bullmq.io/) runs the update worker.
