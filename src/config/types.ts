@@ -9,7 +9,6 @@ const regionTLDs = Object.keys(regions) as [string, ...string[]]
 export const baseAsin10Regex = /(B[\dA-Z]{9}|\d{9}(X|\d))/
 // base regex with beginning and end anchors
 export const asin10Regex = new RegExp(`^${baseAsin10Regex.source}$`)
-export const asin11Regex = /\d{11}/gm
 
 // Reusable types
 // Audible book ASINs are either B-prefixed 10-char identifiers (e.g. B079LRSMNN)
@@ -67,17 +66,6 @@ export const ApiAuthorOnBookSchema = z.object({
 })
 export type ApiAuthorOnBook = z.infer<typeof ApiAuthorOnBookSchema>
 
-export const ApiAuthorProfileSchema = z.object({
-	asin: AsinSchema,
-	description: z.string().optional(),
-	genres: z.array(ApiGenreSchema).optional(),
-	image: z.string().optional(),
-	name: NameSchema,
-	region: RegionSchema,
-	similar: z.array(ApiAuthorOnBookSchema).optional()
-})
-export type ApiAuthorProfile = z.infer<typeof ApiAuthorProfileSchema>
-
 export const ApiNarratorOnBookSchema = z.object({
 	asin: AsinSchema.optional(),
 	name: NameSchema
@@ -107,6 +95,18 @@ export const ApiTagSchema = z.object({
 	type: ApiTagTypeSchema
 })
 export type ApiTag = z.infer<typeof ApiTagSchema>
+
+export const ApiAuthorProfileSchema = z.object({
+	asin: AsinSchema,
+	description: z.string().optional(),
+	genres: z.array(ApiGenreSchema).optional(),
+	image: z.string().optional(),
+	name: NameSchema,
+	region: RegionSchema,
+	similar: z.array(ApiAuthorOnBookSchema).optional(),
+	tags: z.array(ApiTagSchema).optional()
+})
+export type ApiAuthorProfile = z.infer<typeof ApiAuthorProfileSchema>
 
 // Book ratings
 // Star distribution counts derived from Audible's rating response group
@@ -185,12 +185,6 @@ export const ApiBookSummarySchema = z.object({
 })
 export type ApiBookSummary = z.infer<typeof ApiBookSummarySchema>
 
-// What we expect to keep from Audible's HTML pages
-export const HtmlBookSchema = z.object({
-	genres: z.array(ApiGenreSchema).min(1)
-})
-export type HtmlBook = z.infer<typeof HtmlBookSchema>
-
 // Audible
 export const AudibleCategorySchema = z.object({
 	id: GenreAsinSchema,
@@ -244,7 +238,7 @@ export const baseShape = z.object({
 	asin: AsinSchema,
 	authors: z.array(ApiAuthorOnBookSchema),
 	available_codecs: z.array(AudibleCodecSchema).optional(),
-	category_ladders: z.array(AudibleCategoriesSchema),
+	category_ladders: z.array(AudibleCategoriesSchema).optional(),
 	content_type: z.string(),
 	copyright: z.string().optional(),
 	date_first_available: z.string().optional(),

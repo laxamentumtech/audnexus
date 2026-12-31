@@ -1,3 +1,5 @@
+import { beforeAll, describe, expect, it } from 'bun:test'
+
 import { type ApiBook, type AudibleProduct, recognizedContentTypes } from '#config/types'
 import ApiHelper from '#helpers/books/audible/ApiHelper'
 import { BadRequestError, ContentTypeMismatchError, NotFoundError } from '#helpers/errors/ApiErrors'
@@ -66,7 +68,9 @@ function logWarnings(warnings: string[]): void {
 	}
 }
 
-describe('Audible API Live Tests', () => {
+const live = process.env.RUN_LIVE_TESTS === 'true' ? describe : describe.skip
+
+live('Audible API Live Tests', () => {
 	const requiredBookFields = [
 		'asin',
 		'title',
@@ -564,7 +568,7 @@ describe('Audible API Live Tests', () => {
 					// Even valid ASINs may fail for other reasons (network, etc.)
 					// but should NOT fail with BAD_REQUEST
 					if (error instanceof BadRequestError) {
-						fail(`Valid ASIN ${asin} should not be rejected with BadRequestError`)
+						throw new Error(`Valid ASIN ${asin} should not be rejected with BadRequestError`, { cause: error })
 					}
 					if (error instanceof Error && error.message.includes('Bad ASIN')) {
 						console.warn(`[LIVE TEST] Valid ASIN ${asin} rejected as BAD_REQUEST`)

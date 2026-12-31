@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio'
 import type { FastifyBaseLogger } from 'fastify'
 import { htmlToText } from 'html-to-text'
 
@@ -23,12 +24,12 @@ import {
 	FallbackAudibleProduct,
 	fallbackShape
 } from '#config/types'
+import type { PrefetchedApiProduct } from '#helpers/books/audible/ApiBatchHelper'
 import { buildProductQuery, REQUESTED_IMAGE_SIZES } from '#helpers/books/audible/apiParams'
 import {
 	buildArtworkReferences,
 	buildFieldObservations,
 	composeObservation,
-	composeTimestamps,
 	isLiteratureTypeJustified,
 	RawProduct,
 	seriesEvidence
@@ -36,6 +37,7 @@ import {
 import literatureTypeFromProduct from '#helpers/books/audible/literatureType'
 import { mapAudibleTags, parseGoodreadsRating } from '#helpers/books/audible/metadataMapping'
 import { fetchStatus, fetchWithTagsFallback } from '#helpers/books/audible/responseGroups'
+import type { BookDefaultedField } from '#helpers/database/bookWriteProjection'
 import { ContentTypeMismatchError, NotFoundError } from '#helpers/errors/ApiErrors'
 import cleanupDescription from '#helpers/utils/cleanupDescription'
 import fetch from '#helpers/utils/fetchPlus'
@@ -82,6 +84,8 @@ class ApiHelper {
 	private captureHistory: boolean
 	private apiReceivedAt: Date | undefined
 	private historyEvidence: HistoryEvidence | undefined
+	private htmlGenres: ApiGenre[] | undefined
+	private htmlReceivedAt: Date | undefined
 	private observation: BookObservation | undefined
 	private finalData: ApiBook | undefined
 	logger?: FastifyBaseLogger
@@ -230,7 +234,7 @@ class ApiHelper {
 		if (!this.audibleResponse) throw new Error(ErrorMessageNoData(this.asin, 'ApiHelper'))
 
 		// Set category ladders to class variable
-		this.categories = this.audibleResponse.category_ladders.map(({ ladder }) => ladder)
+		this.categories = (this.audibleResponse.category_ladders ?? []).map(({ ladder }) => ladder)
 	}
 
 	/**
@@ -395,7 +399,7 @@ class ApiHelper {
 	private captureHistoryEvidence(jsonResponse: AudibleProduct | undefined): void {
 		if (!this.captureHistory || !this.audibleResponse || !this.apiReceivedAt) return
 		const product = this.audibleResponse
-		const ladders: AudibleCategory[][] = product.category_ladders.map(({ ladder }) =>
+		const ladders: AudibleCategory[][] = (product.category_ladders ?? []).map(({ ladder }) =>
 			ladder.map((c) => ({ ...c }))
 		)
 		this.historyEvidence = {
@@ -436,7 +440,8 @@ class ApiHelper {
 			book,
 			product: evidence.product,
 			copyrightYear: evidence.copyrightYear,
-			apiGenres: evidence.apiGenres,
+			apiGenres: this.htmlGenres ?? evidence.apiGenres,
+			genreSource: this.htmlGenres ? 'audible_html' : 'audible_api',
 			apiTags: book.tags,
 			literatureTypeJustified: isLiteratureTypeJustified(
 				evidence.ladders.length > 0
@@ -449,7 +454,9 @@ class ApiHelper {
 		})
 		this.observation = composeObservation(
 			{
-				...composeTimestamps(this.historyEvidence.apiReceivedAt),
+				observedAt: this.htmlReceivedAt ?? this.historyEvidence.apiReceivedAt,
+				apiReceivedAt: this.historyEvidence.apiReceivedAt,
+				...(this.htmlReceivedAt && { htmlReceivedAt: this.htmlReceivedAt }),
 				responseGroups: this.historyEvidence.responseGroups,
 				requestedRenditions: this.historyEvidence.requestedRenditions
 			},
@@ -457,6 +464,22 @@ class ApiHelper {
 			buildArtworkReferences(evidence.product.product_images)
 		)
 		return this.observation
+	}
+
+	/** Public defaults fill cold results, but do not replace stored values on refresh. */
+	get defaultedFields(): BookDefaultedField[] | undefined {
+		const product = this.audibleResponse
+		if (!product) return undefined
+		const fields: BookDefaultedField[] = []
+		if (product.merchandising_summary === undefined) fields.push('description')
+		if (product.publisher_summary === undefined) fields.push('summary')
+		if (product.isbn === undefined) fields.push('isbn')
+		if (product.narrators === undefined) fields.push('narrators')
+		if (product.runtime_length_min === undefined) fields.push('runtimeLengthMin')
+		if (!isLiteratureTypeJustified(product.category_ladders, product.thesaurus_subject_keywords)) {
+			fields.push('literatureType')
+		}
+		return fields.length ? fields : undefined
 	}
 
 	/**
@@ -572,18 +595,55 @@ class ApiHelper {
 		return json
 	}
 
-	/**
-	 * Accept a product already fetched by the multi-ASIN endpoint.
-	 *
-	 * The batch product is byte-identical to the single-product `product`
-	 * object for the same response groups, so callers pass it straight into
-	 * `parseResponse({ product, response_groups })`. Recording the receipt
-	 * time here keeps history evidence timestamps meaningful when the batch
-	 * response (one receipt for up to 50 products) is the source.
-	 */
-	acceptPrefetchedProduct(product: AudibleProduct['product'], receivedAt: Date): void {
-		this.audibleResponse = product
-		if (this.captureHistory) this.apiReceivedAt = receivedAt
+	private async fetchPageGenres(): Promise<ApiGenre[]> {
+		const helper = new SharedHelper()
+		const url = helper.buildUrl(this.asin, 'https://www.audible', regions[this.region].tld, 'pd')
+		try {
+			const response = await fetch(url, { headers: { 'Accept-Encoding': null } })
+			const receivedAt = this.captureHistory ? new Date() : undefined
+			const dom = cheerio.load(response.data)
+			const genres: ApiGenre[] = []
+			for (const [path, type] of [
+				['tag', 'genre'],
+				['cat', 'tag']
+			] as const) {
+				for (const element of dom(`a[href*="/${path}/"]`)) {
+					const link = dom(element)
+					const asin = /\d{11}/.exec(link.attr('href') ?? '')?.[0]
+					if (!asin) continue
+					const name = htmlToText(link.text(), { wordwrap: false }).trim()
+					if (!name) continue
+					const parsed = ApiGenreSchema.safeParse({ asin, name, type })
+					if (parsed.success) genres.push(parsed.data)
+				}
+			}
+			if (genres.length > 0 && receivedAt) this.htmlReceivedAt = receivedAt
+			return genres
+		} catch (error) {
+			this.logger?.debug(
+				`[AUDIBLE HTML] Failed to fetch genres for ASIN ${this.asin}: ${error instanceof Error ? error.message : error}`
+			)
+			return []
+		}
+	}
+
+	/** Parse the same product shape for a live request or a multi-ASIN result. */
+	async process(prefetched?: PrefetchedApiProduct, allowGenreFallback = false): Promise<ApiBook> {
+		if (prefetched && this.captureHistory) this.apiReceivedAt = prefetched.receivedAt
+		const book = prefetched
+			? await this.parseResponse({
+					product: prefetched.product,
+					response_groups: prefetched.responseGroups
+				})
+			: await this.parseResponse(await this.fetchBook())
+		if (allowGenreFallback && !book.genres?.length) {
+			const genres = await this.fetchPageGenres()
+			if (genres.length > 0) {
+				book.genres = genres
+				if (this.captureHistory) this.htmlGenres = genres
+			}
+		}
+		return book
 	}
 
 	/**

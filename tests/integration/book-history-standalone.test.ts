@@ -1035,6 +1035,33 @@ run('BookHistoryStore against a replica set', () => {
 		expect(await db2.collection('book_history_states').findOne({ _id: stateId })).toBeNull()
 	}, 30000)
 
+	test('refresh repairs malformed narrators but retains the stored ISBN when Audible omits both', async () => {
+		const legacyAsin = 'B0LEGDEF01'
+		const db2 = collections()
+		await db2.collection('books').insertOne(
+			book({
+				asin: legacyAsin,
+				isbn: '9781234567897',
+				narrators: [{ asin: 'not-an-asin', name: 'Prior Narrator' }]
+			}) as never,
+			{ bypassDocumentValidation: true }
+		)
+		const result = await bookHistoryStore.persistObservation({
+			asin: legacyAsin,
+			region: REGION,
+			generation: 1,
+			book: book({ asin: legacyAsin, narrators: [], isbn: '' }),
+			defaultedFields: ['narrators', 'isbn'],
+			observation: observation()
+		})
+		expect(result.disposition).toBe('accepted')
+		expect(result.modified).toBe(true)
+		const stored = await db2.collection('books').findOne({ asin: legacyAsin })
+		expect(stored?.narrators).toEqual([])
+		expect(stored?.isbn).toBe('9781234567897')
+		expect(ApiBookSchema.safeParse(stored).success).toBe(true)
+	}, 30000)
+
 	test('unparsed artwork references are retained without an image ID', async () => {
 		const result = await bookHistoryStore.persistObservation(
 			persistInput({
@@ -1906,7 +1933,7 @@ run('BookHistoryStore against a replica set', () => {
 		delete product.series
 		delete product.publication_name
 		// With AUDIBLE_BATCH_SIZE=1 the backfill takes the per-book path, so
-		// the REAL StitchHelper/ApiHelper fetches a SINGLE product
+		// the real API helper fetches a SINGLE product
 		// (`response.data.product`), not the bulk `{ products: [...] }` shape.
 		mockFetch.mockClear()
 		mockFetch.mockResolvedValue({

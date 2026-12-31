@@ -39,7 +39,13 @@ export default class PaprAudibleAuthorHelper {
 	 */
 	async create(): Promise<PaprAuthorReturn> {
 		try {
-			await AuthorModel.insertOne(this.authorData)
+			await AuthorModel.insertOne({
+				description: '',
+				genres: [],
+				image: '',
+				similar: [],
+				...this.authorData
+			})
 			return {
 				data: (await this.findOneWithProjection()).data,
 				modified: true
@@ -139,6 +145,19 @@ export default class PaprAudibleAuthorHelper {
 		}
 	}
 
+	/** Filling recommendations must not reset the metadata refresh clock. */
+	async fillMissingSimilar(similar: NonNullable<ApiAuthorProfile['similar']>) {
+		await AuthorModel.collection.updateOne(
+			{
+				asin: this.asin,
+				$or: [{ region: { $exists: false } }, { region: this.options.region }],
+				'similar.0': { $exists: false }
+			},
+			{ $set: { similar } }
+		)
+		return (await this.findOneWithProjection()).data
+	}
+
 	/**
 	 * Set authorData in the class object
 	 */
@@ -146,46 +165,30 @@ export default class PaprAudibleAuthorHelper {
 		this.authorData = authorData
 	}
 
-	/**
-	 * Creates an author if it doesn't exist.
-	 *
-	 * Updates an existing author if:
-	 *
-	 * 1. `options.update` is 1 and the author exists
-	 * 2. The incoming data is different from the existing data
-	 * 3. Genres exist or are different
-	 */
+	/** Creates an author or updates fields that the upstream supplied. */
 	async createOrUpdate(): Promise<PaprAuthorReturn> {
-		const findInDb = await this.findOneWithProjection()
+		const found = await this.findOneWithProjection()
+		if (this.options.update !== '1' || !found.data) return this.create()
 
-		// Update
-		if (this.options.update === '1' && findInDb.data) {
-			const data = findInDb.data
-			// If the objects are the exact same return right away
-			const isEqual = this.sharedHelper.isEqualData(data, this.authorData)
-			if (isEqual) {
-				return {
-					data: data,
-					modified: false
-				}
-			}
-			// Check state of existing author
-			// Only update if either genres exist and can be checked
-			// -or if genres exist on new item but not old
-			if (data.genres || (!data.genres && this.authorData.genres)) {
-				// Only update if it's not nuked data
-				if (this.authorData.genres?.length) {
-					this.logger?.info(NoticeUpdateAsin(this.asin, 'author'))
-					// Update
-					return this.update()
-				}
-			}
-			// No update performed, return original
-			return findInDb
+		const write = this.authorWrite()
+		if (this.sharedHelper.isEqualData(found.data, { ...found.data, ...write })) return found
+
+		this.logger?.info(NoticeUpdateAsin(this.asin, 'author'))
+		return this.update(write)
+	}
+
+	private authorWrite(): Partial<ApiAuthorProfile> {
+		const { asin, name, region, description, genres, image, similar, tags } = this.authorData
+		return {
+			asin,
+			name,
+			region,
+			...(description?.trim() && { description }),
+			...(genres?.length && { genres }),
+			...(image?.trim() && { image }),
+			...(similar?.length && { similar }),
+			...(tags?.length && { tags })
 		}
-
-		// Create
-		return this.create()
 	}
 
 	/**
@@ -194,7 +197,7 @@ export default class PaprAudibleAuthorHelper {
 	 * Always sets createdAt and updatedAt fields.
 	 * Returns altered Document using findOneWithProjection.
 	 */
-	async update(): Promise<PaprAuthorReturn> {
+	async update(write = this.authorWrite()): Promise<PaprAuthorReturn> {
 		try {
 			const found = await this.findOne()
 			if (!found.data) {
@@ -203,7 +206,7 @@ export default class PaprAudibleAuthorHelper {
 			await AuthorModel.updateOne(
 				{ asin: this.asin, $or: [{ region: { $exists: false } }, { region: this.options.region }] },
 				{
-					$set: { ...this.authorData, createdAt: found.data._id.getTimestamp() },
+					$set: { ...write, createdAt: found.data._id.getTimestamp() },
 					$currentDate: { updatedAt: true }
 				}
 			)

@@ -272,7 +272,7 @@ paths:
   '/books/{ASIN}':
     get:
       summary: The API returns a book.
-      description: The endpoint returns one book.
+      description: The endpoint returns one book. If the JSON catalog has no genres, Audnexus checks the book page for them.
       operationId: getBookById
       parameters:
         - name: update
@@ -1030,7 +1030,7 @@ paths:
   '/books/{ASIN}/chapters':
     get:
       summary: The API returns chapters for a book.
-      description: The endpoint returns chapters for the requested `ASIN`.
+      description: The endpoint returns chapters for the requested `ASIN` without Audible credentials.
       operationId: getChapterById
       parameters:
         - name: update
@@ -1316,7 +1316,7 @@ paths:
   '/authors/{ASIN}':
     get:
       summary: The API returns an author.
-      description: The endpoint returns one author for the requested `ASIN`.
+      description: The first lookup checks Audible's author page for similar authors. Later lookups return the saved list. Scheduled refreshes use only the JSON catalog.
       operationId: getAuthorById
       parameters:
         - name: ASIN
@@ -1328,6 +1328,13 @@ paths:
         - name: update
           in: query
           description: The value `1` requests an upstream data refresh.
+          required: false
+          schema:
+            type: string
+            enum: ['0', '1']
+        - name: includeSimilar
+          in: query
+          description: Set to `0` to skip the page on first lookup. Set to `1` to fetch a missing list for a stored author without `update=1`. A saved list is always returned.
           required: false
           schema:
             type: string
@@ -1606,6 +1613,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Person'
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tag'
       required:
         - asin
         - name

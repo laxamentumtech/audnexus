@@ -223,10 +223,7 @@ class UpdateScheduler {
 					asin,
 					{ region, update: '1' },
 					this.redis as unknown as FastifyRedis | null,
-					{
-						logger: this.logger,
-						skipHtml: true
-					}
+					{ logger: this.logger }
 				),
 			'book',
 			book,

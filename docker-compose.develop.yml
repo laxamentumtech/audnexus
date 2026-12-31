@@ -3,14 +3,12 @@ services:
     image: ${AUDNEXUS_IMAGE:-ghcr.io/laxamentumtech/audnexus:develop}
     restart: always
     environment:
-      ADP_TOKEN: ${ADP_TOKEN}
       AUDIBLE_BATCH_SIZE: ${AUDIBLE_BATCH_SIZE:-1}
       BOOK_HISTORY_ENABLED: ${BOOK_HISTORY_ENABLED:-false}
       DB_INDEX_BUILD_WAIT_MS: ${DB_INDEX_BUILD_WAIT_MS:-1800000}
       DB_INDEX_MODE: ${DB_INDEX_MODE:-auto}
       MAX_REQUESTS: ${MAX_REQUESTS:-300}
       MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/audnexus}
-      PRIVATE_KEY: ${PRIVATE_KEY}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://redis-cache:6379}
       REDIS_CACHE_TTL_SECONDS: ${REDIS_CACHE_TTL_SECONDS:-432000}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
@@ -48,13 +46,11 @@ services:
     restart: unless-stopped
     command: ['bun', 'run', 'worker']
     environment:
-      ADP_TOKEN: ${ADP_TOKEN}
       AUDIBLE_BATCH_SIZE: ${AUDIBLE_BATCH_SIZE:-1}
       BOOK_HISTORY_ENABLED: ${BOOK_HISTORY_ENABLED:-false}
       DB_INDEX_BUILD_WAIT_MS: ${DB_INDEX_BUILD_WAIT_MS:-1800000}
       DB_INDEX_MODE: ${DB_INDEX_MODE:-auto}
       MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/audnexus}
-      PRIVATE_KEY: ${PRIVATE_KEY}
       REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://redis-cache:6379}
       REDIS_CACHE_TTL_SECONDS: ${REDIS_CACHE_TTL_SECONDS:-432000}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}

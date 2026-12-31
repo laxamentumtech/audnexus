@@ -236,12 +236,8 @@ describe('UpdateScheduler should', () => {
 		)
 	})
 
-	test('book walk pins forceUpdate off and skipHtml true', async () => {
-		// The walk already selects stale rows, so forceUpdate must stay off
-		// (a forced refetch would refetch every row on every pass);
-		// skipHtml keeps the background walk off the product page. The
-		// options-object API carries both: `forceUpdate` absent (the helper
-		// defaults it off) and `skipHtml` pinned true.
+	test('book walk keeps the normal recency gate', async () => {
+		// The walk selects stale rows and still honors the show helper recency gate.
 		const doc = makeStaleDoc()
 		mockBookFind.mockResolvedValueOnce([doc]).mockResolvedValueOnce([])
 		mockBookHandler.mockResolvedValue(undefined)
@@ -251,9 +247,8 @@ describe('UpdateScheduler should', () => {
 		expect(asin).toBe(doc.asin)
 		expect(options).toEqual({ region: doc.region, update: '1' })
 		expect(redis).toBe(ctx.client)
-		expect(showOptions).toEqual({ logger: mockLogger, skipHtml: true })
+		expect(showOptions).toEqual({ logger: mockLogger })
 		expect(showOptions.forceUpdate).toBeUndefined()
-		expect(showOptions.skipHtml).toBe(true)
 	})
 
 	test('walks chapters stalest-first with the updatedAt filter', async () => {

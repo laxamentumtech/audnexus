@@ -225,6 +225,21 @@ describe('PaprAudibleBookHelper should', () => {
 			{ $unset: { ratingsBackfillSkip: '' } }
 		)
 	})
+	test('keeps stored metadata when an API refresh supplies only defaults for missing fields', async () => {
+		const partial = { ...parsedBook, isbn: '', runtimeLengthMin: 0 }
+		const defaults = ['isbn', 'runtimeLengthMin'] as const
+		helper.setData(partial, defaults)
+		mockIsEqualData.mockImplementationOnce((stored, incoming) => Bun.deepEquals(stored, incoming))
+		await expect(helper.createOrUpdate()).resolves.toEqual({ data: parsedBook, modified: false })
+		expect(mockNativeUpdateOne).not.toHaveBeenCalled()
+
+		helper.setData({ ...partial, title: 'Revised title' }, defaults)
+		await helper.createOrUpdate()
+		const fields = mockNativeUpdateOne.mock.calls[0][1][0].$set
+		expect(fields.title).toEqual({ $literal: 'Revised title' })
+		expect(fields).not.toHaveProperty('isbn')
+		expect(fields).not.toHaveProperty('runtimeLengthMin')
+	})
 	test('createOrUpdate needs to create', async () => {
 		const obj = { data: parsedBook, modified: true }
 		mockFindOne.mockResolvedValueOnce(null)
@@ -254,7 +269,7 @@ describe('PaprAudibleBookHelper should', () => {
 		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
 	})
 	test('createOrUpdate preserves stored genres when the incoming book has none', async () => {
-		// Regression (skipHtml background passes): a stored book with
+		// Regression (JSON-only refreshes): a stored book with
 		// genres is re-fetched as a genre-less product (no category
 		// ladders, no HTML scrape). The stored genres must be preserved
 		// so the remaining changed fields persist through the genre
@@ -285,7 +300,7 @@ describe('PaprAudibleBookHelper should', () => {
 	})
 	test('createOrUpdate does not clobber concurrent genres on a genre-less update', async () => {
 		// Concurrent-refresh regression: the stored row carries genres A,
-		// the incoming book is genre-less (a skipHtml background pass),
+		// the incoming book is genre-less (a JSON-only refresh),
 		// and a concurrent genre refresh stores genres B on the row
 		// BEFORE update() re-reads it (the fresh read the effective
 		// write is rebuilt against), so the write carries the fresh

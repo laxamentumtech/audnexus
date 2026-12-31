@@ -34,7 +34,11 @@ import { ApiBookSchema, asin10Regex, AsinSchema } from '#config/types'
 import { parseArtworkReference } from '#helpers/books/audible/BookObservation'
 import type { ComparisonResult } from '#helpers/books/BookHistoryComparison'
 import { compareBookObservation } from '#helpers/books/BookHistoryComparison'
-import { buildEffectiveWrite, isValidStoredGenres } from '#helpers/database/bookWriteProjection'
+import {
+	type BookDefaultedField,
+	buildEffectiveWrite,
+	isValidStoredGenres
+} from '#helpers/database/bookWriteProjection'
 import {
 	assertRequiredIndexes,
 	IndexRequirementError,
@@ -61,6 +65,7 @@ export interface PersistInput {
 	region: string
 	generation: number
 	book: ApiBook
+	defaultedFields?: readonly BookDefaultedField[]
 	observation: BookObservation
 }
 
@@ -501,7 +506,7 @@ export class BookHistoryStore {
 	 * state snapshot; no generation is consumed for stale work.
 	 */
 	async persistObservation(input: PersistInput): Promise<PersistResult> {
-		const { asin, region, generation, book, observation } = input
+		const { asin, region, generation, book, defaultedFields, observation } = input
 		return await this.withTx(async (session) => {
 			const key = bookKey(asin, region)
 			const stateCol = this.collection<StateDoc>(COLLECTIONS.state)
@@ -565,8 +570,8 @@ export class BookHistoryStore {
 					.map((f) => [f.field, true])
 			)
 			// Genre preservation (mirrors PaprAudibleBookHelper.createOrUpdate):
-			// background passes (the scheduler walk, the ratings backfill)
-			// skip the HTML scrape, so a ladder-less API response arrives
+			// regular and background passes
+			// are JSON-only, so a ladder-less API response arrives
 			// genre-less. Without the merge the genre safeguard below would
 			// reject the WHOLE update — every changed field (title, ratings)
 			// frozen while the scheduler marks the row checked and re-hits
@@ -609,7 +614,19 @@ export class BookHistoryStore {
 			// its internal keys stripped, so its stored values are retained
 			// exactly as before.
 			const storedSource = currentBook ? (oldApi ?? stripDocMeta(currentBook)) : null
-			const { book: writeBook, unset } = buildEffectiveWrite(storedSource, normBook, seriesRemoval)
+			const { book: writeBook, unset } = buildEffectiveWrite(
+				storedSource,
+				normBook,
+				seriesRemoval,
+				// An invalid legacy row may need a required default to become readable.
+				oldApi
+					? defaultedFields
+					: defaultedFields?.filter(
+							(field) =>
+								storedSource?.[field] !== undefined &&
+								ApiBookSchema.shape[field].safeParse(storedSource[field]).success
+						)
+			)
 			if (currentBook && oldApi && deepEqualBook(oldApi, writeBook)) {
 				// Equal public projection is still an accepted
 				// observation: rendition transitions can change without

@@ -1,20 +1,9 @@
-import * as cheerio from 'cheerio'
-import { Element } from 'domhandler'
-import type { FastifyBaseLogger } from 'fastify'
-import { htmlToText } from 'html-to-text'
 import lodash from 'lodash'
 
 import { getPerformanceConfig } from '#config/performance'
-import { ApiGenre, ApiGenreSchema, asin11Regex, baseAsin10Regex } from '#config/types'
 import { PaprDocument } from '#config/typing/papr'
-import { NoticeGenreNotAvailable } from '#static/messages'
 
 class SharedHelper {
-	logger?: FastifyBaseLogger
-
-	constructor(logger?: FastifyBaseLogger) {
-		this.logger = logger
-	}
 	/**
 	 * Creates URL to use in fetchBook
 	 * @param {string} ASIN The Audible ID to base the URL on
@@ -35,49 +24,6 @@ class SharedHelper {
 		const argArr = [FQDN, baseUrl, ASIN]
 		const reqUrl = argArr.join('/') + (params ? `?${params}` : '')
 		return reqUrl
-	}
-
-	/**
-	 * Checks the presence of genres on html page and formats them into JSON.
-	 * @param {string} asin the ASIN of the book or author
-	 * @param {NodeListOf<Element>} genres selected source from categoriesLabel
-	 * @param {string} type the type to assign to the returned objects
-	 * @returns {ApiGenre[]}
-	 */
-	collectGenres(asin: string, genres: cheerio.Cheerio<Element>[], type: string): ApiGenre[] {
-		// Check and label each genre
-		const genreArr: ApiGenre[] = genres
-			.map((genre, index) => {
-				// Only proceed if there's an ID to use
-				const href = genre.attr('href')
-				if (href) {
-					const catAsin = this.getGenreAsinFromUrl(href)
-					// Verify existence of name and valid ID
-					if (genre.text() && catAsin) {
-						// Cleanup the name of the genre
-						const cleanedName = htmlToText(genre.text(), { wordwrap: false })
-						// Create the genre object
-						const parsed = ApiGenreSchema.safeParse({
-							asin: catAsin,
-							name: cleanedName,
-							type: type
-						})
-						if (parsed.success) return parsed.data
-						this.logger?.warn(parsed.error)
-					}
-				} else {
-					this.logger?.info(NoticeGenreNotAvailable(asin, index))
-				}
-			})
-			.filter((genre) => genre) as ApiGenre[] // Filter out undefined values
-
-		// Only return map if there's at least one genre
-		if (genreArr.length > 0) {
-			return genreArr
-		}
-
-		// If there's no genre, return an empty array
-		return [] as ApiGenre[]
 	}
 
 	/**
@@ -108,36 +54,6 @@ class SharedHelper {
 			return true
 		}
 		return false
-	}
-
-	/**
-	 * Get genres from a specific selector.
-	 * @param {cheeriom.Cheerio} dom the cheerio object to extract from
-	 * @param {string} selector the selector to extract from
-	 * @returns {cheerio.Cheerio<cheerio.Element>[]} the genres from the selector
-	 */
-	getGenresFromHtml(dom: cheerio.CheerioAPI, selector: string): cheerio.Cheerio<Element>[] {
-		return dom(selector)
-			.toArray()
-			.map((element) => dom(element)) as cheerio.Cheerio<Element>[]
-	}
-
-	/**
-	 * Regex to return just the ASIN from the given URL
-	 * @param {string} url string to extract ASIN from
-	 * @returns {string} ASIN.
-	 */
-	getAsinFromUrl(url: string): string | undefined {
-		return baseAsin10Regex.exec(url)?.[0]
-	}
-
-	/**
-	 * Regex to return just the 11 digit ASIN from the given URL
-	 * @param {string} url string to extract ASIN from
-	 * @returns {string} ASIN.
-	 */
-	getGenreAsinFromUrl(url: string): string | undefined {
-		return url.match(asin11Regex)?.[0]
 	}
 
 	/**

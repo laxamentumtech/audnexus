@@ -12,6 +12,14 @@ import {
 	ApiRatingsSchema
 } from '#config/types'
 
+export type BookDefaultedField =
+	| 'description'
+	| 'summary'
+	| 'isbn'
+	| 'narrators'
+	| 'runtimeLengthMin'
+	| 'literatureType'
+
 /** The series fields a persistence path may clear on explicit removal. */
 export const SERIES_FIELDS = ['seriesPrimary', 'seriesSecondary'] as const
 
@@ -63,12 +71,15 @@ export interface SeriesRemovalEvidence {
 export function buildEffectiveWrite(
 	stored: ApiBook | null | undefined,
 	incoming: ApiBook,
-	seriesRemoval: SeriesRemovalEvidence
+	seriesRemoval: SeriesRemovalEvidence,
+	defaultedFields?: readonly BookDefaultedField[]
 ): EffectiveWrite {
-	// Own enumerable entries with non-undefined values.
+	// On insert, retain the defaults needed for the public book shape.
 	const defined: Record<string, unknown> = {}
 	for (const [key, value] of Object.entries(incoming)) {
-		if (value !== undefined) defined[key] = value
+		if (value === undefined) continue
+		if (stored && defaultedFields?.includes(key as BookDefaultedField)) continue
+		defined[key] = value
 	}
 	const effective: Record<string, unknown> = {
 		...(stored as unknown as Record<string, unknown> | undefined),
@@ -176,10 +187,13 @@ export function buildEffectiveWrite(
  * re-introduced. An empty/absent incoming genres list carries no genre
  * evidence, so it is omitted (never nukes stored genres).
  */
-export function buildEvidenceOnlyWrite(incoming: ApiBook): Record<string, unknown> {
+export function buildEvidenceOnlyWrite(
+	incoming: ApiBook,
+	defaultedFields?: readonly BookDefaultedField[]
+): Record<string, unknown> {
 	const write: Record<string, unknown> = {}
 	for (const [key, value] of Object.entries(incoming)) {
-		if (value === undefined) continue
+		if (value === undefined || defaultedFields?.includes(key as BookDefaultedField)) continue
 		if (key === 'genres' && !(Array.isArray(value) && value.length > 0)) continue
 		write[key] = value
 	}

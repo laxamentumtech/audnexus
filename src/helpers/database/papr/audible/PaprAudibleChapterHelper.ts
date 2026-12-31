@@ -25,7 +25,7 @@ export default class PaprAudibleChapterHelper {
 		this.asin = asin
 		this.options = options
 		this.logger = logger
-		this.sharedHelper = new SharedHelper(logger)
+		this.sharedHelper = new SharedHelper()
 	}
 
 	/**

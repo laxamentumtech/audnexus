@@ -33,7 +33,6 @@ import { ApiQueryString } from '#config/types'
 import * as checkers from '#config/typing/checkers'
 import PaprAudibleAuthorHelper from '#helpers/database/papr/audible/PaprAudibleAuthorHelper'
 import {
-	authorWithoutGenresWithoutProjection,
 	authorWithoutProjection,
 	parsedAuthor,
 	parsedAuthorWithoutGenres
@@ -176,25 +175,12 @@ describe('PaprAudibleAuthorHelper should', () => {
 		helper.setData(parsedAuthor)
 		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
 	})
-	test('createOrUpdate genres on old, but not on new', async () => {
-		const obj = { data: parsedAuthor, modified: false }
-		mockIsEqualData.mockReturnValue(false)
-		mockFindOne
-			.mockResolvedValueOnce(parsedAuthor as unknown as AuthorDocument)
-			.mockResolvedValueOnce(authorWithoutProjection)
-			.mockResolvedValue(parsedAuthor as unknown as AuthorDocument)
+	test('does not rewrite an unchanged older author when upstream omits genres', async () => {
+		mockIsEqualData.mockReturnValue(true)
 		helper.setData(parsedAuthorWithoutGenres)
-		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
-	})
-	test('createOrUpdate no genres on new or old', async () => {
-		const obj = { data: parsedAuthorWithoutGenres, modified: false }
-		mockIsEqualData.mockReturnValue(false)
-		mockFindOne
-			.mockResolvedValueOnce(parsedAuthorWithoutGenres as unknown as AuthorDocument)
-			.mockResolvedValueOnce(authorWithoutGenresWithoutProjection)
-			.mockResolvedValue(parsedAuthorWithoutGenres as unknown as AuthorDocument)
-		helper.setData(parsedAuthorWithoutGenres)
-		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
+		await expect(helper.createOrUpdate()).resolves.toEqual({ data: parsedAuthor, modified: false })
+		expect(mockIsEqualData).toHaveBeenCalledWith(parsedAuthor, parsedAuthor)
+		expect(mockUpdateOne).not.toHaveBeenCalled()
 	})
 	test('createOrUpdate logs info when updating', async () => {
 		const mockLogger = createMockLogger()
