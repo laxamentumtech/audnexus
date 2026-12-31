@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio'
 import type { FastifyBaseLogger } from 'fastify'
 import { htmlToText } from 'html-to-text'
 
@@ -83,6 +84,8 @@ class ApiHelper {
 	private captureHistory: boolean
 	private apiReceivedAt: Date | undefined
 	private historyEvidence: HistoryEvidence | undefined
+	private htmlGenres: ApiGenre[] | undefined
+	private htmlReceivedAt: Date | undefined
 	private observation: BookObservation | undefined
 	private finalData: ApiBook | undefined
 	logger?: FastifyBaseLogger
@@ -437,7 +440,8 @@ class ApiHelper {
 			book,
 			product: evidence.product,
 			copyrightYear: evidence.copyrightYear,
-			apiGenres: evidence.apiGenres,
+			apiGenres: this.htmlGenres ?? evidence.apiGenres,
+			genreSource: this.htmlGenres ? 'audible_html' : 'audible_api',
 			apiTags: book.tags,
 			literatureTypeJustified: isLiteratureTypeJustified(
 				evidence.ladders.length > 0
@@ -450,8 +454,9 @@ class ApiHelper {
 		})
 		this.observation = composeObservation(
 			{
-				observedAt: this.historyEvidence.apiReceivedAt,
+				observedAt: this.htmlReceivedAt ?? this.historyEvidence.apiReceivedAt,
 				apiReceivedAt: this.historyEvidence.apiReceivedAt,
+				...(this.htmlReceivedAt && { htmlReceivedAt: this.htmlReceivedAt }),
 				responseGroups: this.historyEvidence.responseGroups,
 				requestedRenditions: this.historyEvidence.requestedRenditions
 			},
@@ -590,15 +595,55 @@ class ApiHelper {
 		return json
 	}
 
-	/** Parse the same product shape for a live request or a multi-ASIN result. */
-	async process(prefetched?: PrefetchedApiProduct): Promise<ApiBook> {
-		if (!prefetched) return this.parseResponse(await this.fetchBook())
+	private async fetchPageGenres(): Promise<ApiGenre[]> {
+		const helper = new SharedHelper()
+		const url = helper.buildUrl(this.asin, 'https://www.audible', regions[this.region].tld, 'pd')
+		try {
+			const response = await fetch(url, { headers: { 'Accept-Encoding': null } })
+			const receivedAt = this.captureHistory ? new Date() : undefined
+			const dom = cheerio.load(response.data)
+			const genres: ApiGenre[] = []
+			for (const [path, type] of [
+				['tag', 'genre'],
+				['cat', 'tag']
+			] as const) {
+				for (const element of dom(`a[href*="/${path}/"]`)) {
+					const link = dom(element)
+					const asin = /\d{11}/.exec(link.attr('href') ?? '')?.[0]
+					if (!asin) continue
+					const name = htmlToText(link.text(), { wordwrap: false }).trim()
+					if (!name) continue
+					const parsed = ApiGenreSchema.safeParse({ asin, name, type })
+					if (parsed.success) genres.push(parsed.data)
+				}
+			}
+			if (genres.length > 0 && receivedAt) this.htmlReceivedAt = receivedAt
+			return genres
+		} catch (error) {
+			this.logger?.debug(
+				`[AUDIBLE HTML] Failed to fetch genres for ASIN ${this.asin}: ${error instanceof Error ? error.message : error}`
+			)
+			return []
+		}
+	}
 
-		if (this.captureHistory) this.apiReceivedAt = prefetched.receivedAt
-		return this.parseResponse({
-			product: prefetched.product,
-			response_groups: prefetched.responseGroups
-		})
+	/** Parse the same product shape for a live request or a multi-ASIN result. */
+	async process(prefetched?: PrefetchedApiProduct, allowGenreFallback = false): Promise<ApiBook> {
+		if (prefetched && this.captureHistory) this.apiReceivedAt = prefetched.receivedAt
+		const book = prefetched
+			? await this.parseResponse({
+					product: prefetched.product,
+					response_groups: prefetched.responseGroups
+				})
+			: await this.parseResponse(await this.fetchBook())
+		if (allowGenreFallback && !book.genres?.length) {
+			const genres = await this.fetchPageGenres()
+			if (genres.length > 0) {
+				book.genres = genres
+				if (this.captureHistory) this.htmlGenres = genres
+			}
+		}
+		return book
 	}
 
 	/**

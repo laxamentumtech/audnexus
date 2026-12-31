@@ -91,19 +91,6 @@ describe('PerformanceConfig', () => {
 		})
 	})
 
-	describe('Scheduled author enrichment', () => {
-		it.each([undefined, 'false', 'maybe', 'true', '1'])(
-			'only enables enrichment for explicit true values (%s)',
-			(value) => {
-				if (value === undefined) delete process.env.SCHEDULER_AUTHOR_INCLUDE_SIMILAR
-				else process.env.SCHEDULER_AUTHOR_INCLUDE_SIMILAR = value
-				expect(createPerformanceConfig().SCHEDULER_AUTHOR_INCLUDE_SIMILAR).toBe(
-					value === 'true' || value === '1'
-				)
-			}
-		)
-	})
-
 	describe('METRICS_ENABLED Parsing', () => {
 		it('should parse "true" as true', () => {
 			process.env.METRICS_ENABLED = 'true'

@@ -86,14 +86,25 @@ test.each([
 			? { requestedType: 'author', actualType: 'book' }
 			: { code: 'REGION_UNAVAILABLE' }
 	await expect(new ApiHelper(asin, 'us').process(true)).rejects.toMatchObject({
-		statusCode,
-		details
+		details,
+		statusCode
 	})
 	expect(get.mock.calls.map(([url]) => new URL(url).hostname)).toEqual([
 		'api.audible.com',
 		'api.audible.com'
 	])
 	expect(new URL(get.mock.calls[1][0]).searchParams.get('response_groups')).toBe('product_attrs')
+})
+
+test.each([429, 503])('a failed product lookup (%s) is not a missing author', async (status) => {
+	const failure = { status, data: {} }
+	spyOn(pooledAxios, 'get')
+		.mockRejectedValueOnce({ response: { status: 404 } })
+		.mockResolvedValueOnce(failure)
+	await expect(new ApiHelper(asin, 'us').process()).rejects.toMatchObject({
+		cause: failure,
+		message: expect.stringContaining('Audible product API')
+	})
 })
 
 test('treats a missing product asin as the requested asin', async () => {

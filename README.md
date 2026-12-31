@@ -79,7 +79,9 @@ Audnexus prepares its database, collection validators, and required indexes at s
 
 The [API reference](https://audnex.us/) describes book, author, chapter, search, history, artwork, health, and metrics endpoints. It also lists supported regions and request parameters. The [OpenAPI source](docs/spec/audnexus.yaml) is in this repository.
 
-Use `GET /authors/{ASIN}?includeSimilar=1` to request Audible's "Listeners also enjoy" list when Audnexus first fetches the author. For a stored author, also pass `update=1`. Refreshes still honor `UPDATE_THRESHOLD`. Ordinary requests and `update=1` alone do not fetch the author page. If the page has no usable list, Audnexus keeps the last stored list, if any. Author tags from Audible's JSON appear in `tags`, separate from any stored `genres`.
+On the first public lookup of an author, Audnexus also checks Audible's author page for the "Listeners also enjoy" list. Pass `includeSimilar=0` to skip that check. If a stored author has no list, use `GET /authors/{ASIN}?includeSimilar=1` to fetch it without refreshing the profile. Audnexus returns a saved list without fetching it again. Author tags from Audible's JSON appear in `tags`, separate from stored `genres`.
+
+If Audible's JSON has no genres for a book, a public lookup can fill them from the book page. Scheduled refreshes and ratings backfills use only the API and keep stored genres and recommendations when the API omits them.
 
 Typed errors and rate-limit errors use an `error` object with a code, message, and optional details. Some routes return their own error shapes. A rate-limit response, for example, is:
 
@@ -198,7 +200,6 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `UPDATE_INTERVAL_AUTHORS` | `UPDATE_INTERVAL` (else `30`) | Days between author update passes. `0` disables only the author schedule. |
 | `UPDATE_INTERVAL_BOOKS` | `UPDATE_INTERVAL` (else `30`) | Days between book update passes. `0` disables only the book schedule. |
 | `UPDATE_INTERVAL_CHAPTERS` | `30` | Days between chapter update passes. `0` disables the chapter schedule. |
-| `SCHEDULER_AUTHOR_INCLUDE_SIMILAR` | `false` | Set to `true` on the worker to fetch similar authors during enabled author refresh passes. This does not enable the author schedule. |
 | `UPDATE_THRESHOLD` | `7` | Minimum age in days before checking a document for updates again. |
 | `RATE_LIMIT_COOLDOWN_BASE_MS` | `120000` | Initial inter-item cooldown after consecutive rate-limit responses. |
 | `RATE_LIMIT_COOLDOWN_MAX_MS` | `7200000` | Maximum adaptive cooldown in milliseconds. |

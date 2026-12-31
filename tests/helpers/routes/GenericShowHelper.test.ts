@@ -731,7 +731,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		const result = (await optionsHelper.handler()) as ApiBook
 
 		expect(result).toBe(storedBook)
-		expect(mockBookApiProcess).toHaveBeenCalledWith(prefetched)
+		expect(mockBookApiProcess).toHaveBeenCalledWith(prefetched, false)
 		// The pre-reserved generation is used: no new reservation, and the
 		// observation persists under generation 12.
 		expect(mockReserveGeneration).not.toHaveBeenCalled()

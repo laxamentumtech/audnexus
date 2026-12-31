@@ -91,13 +91,32 @@ function upstream(page?: string) {
 }
 
 describe('Audnexus author metadata', () => {
-	test('ordinary cold requests only use JSON and cache the new author', async () => {
+	test('loads and saves similar authors on the first lookup only', async () => {
 		stored = null
-		const get = upstream()
+		const get = upstream(similarPage)
 		const response = await request(path)
 		expect(response.statusCode).toBe(200)
-		expect(response.json()).toEqual({ asin, region: 'us', name: 'Updated Author' })
+		expect(response.json()).toEqual({
+			asin,
+			description: '',
+			genres: [],
+			image: '',
+			name: 'Updated Author',
+			region: 'us',
+			similar
+		})
 		expect(cache).toBe(response.body)
+		expect((await request(path)).json().similar).toEqual(similar)
+		cache = null
+		expect((await request(`${path}?includeSimilar=1`)).json().similar).toEqual(similar)
+		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog, authorPage])
+	})
+
+	test('includeSimilar=0 skips the page on first lookup', async () => {
+		stored = null
+		const get = upstream(similarPage)
+		const response = await request(`${path}?includeSimilar=0`)
+		expect(response.json().similar).toEqual([])
 		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog])
 	})
 
@@ -112,30 +131,52 @@ describe('Audnexus author metadata', () => {
 		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog])
 	})
 
-	test('ignores enrichment on stored reads and recent refreshes, but fetches on a stale opt-in', async () => {
+	test('serves a saved list even on an explicit metadata refresh', async () => {
 		const get = upstream(similarPage)
-		const read = await request(`${path}?includeSimilar=1`)
-		expect(read.json().similar).toEqual(parsedAuthor.similar)
-		expect(get).not.toHaveBeenCalled()
 		const refreshed = await request(`${path}?includeSimilar=1&update=1`)
-		expect(refreshed.json().similar).toEqual(similar)
-		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog, authorPage])
-		const recent = await request(`${path}?includeSimilar=1&update=1`)
-		expect(recent.json().similar).toEqual(similar)
-		expect(get).toHaveBeenCalledTimes(2)
+		expect(refreshed.json().similar).toEqual(parsedAuthor.similar)
+		expect(refreshed.json().name).toBe('Updated Author')
+		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog])
 	})
 
 	test.each([undefined, '<main>No similar authors</main>'])(
-		'preserves the last list when the page is unavailable (%s)',
+		'keeps the JSON profile when the first page has no usable list (%s)',
 		async (page) => {
+			stored = null
 			const get = upstream(page)
-			const response = await request(`${path}?includeSimilar=1&update=1`)
+			const response = await request(`${path}?includeSimilar=1`)
 			expect(response.statusCode).toBe(200)
-			expect(response.json().similar).toEqual(parsedAuthor.similar)
-			expect(response.json().name).toBe('Updated Author')
+			expect(response.json().similar).toEqual([])
+			expect((await request(path)).json().name).toBe('Updated Author')
 			expect(get.mock.calls.map(([url]) => url)).toEqual([catalog, authorPage])
 		}
 	)
+
+	test('fills a cached missing list on request without refreshing the author', async () => {
+		const updatedAt = new Date()
+		stored = { ...stored!, similar: [], updatedAt }
+		cache = JSON.stringify({ ...parsedAuthor, similar: [] })
+		const originalCollection = AuthorModel.collection
+		const updateOne = mock(async (_filter, update) => {
+			Object.assign(stored!, update.$set)
+			return { modifiedCount: 1 }
+		})
+		Object.assign(AuthorModel, { collection: { updateOne } })
+		try {
+			const get = upstream(similarPage)
+			expect((await request(path)).json().similar).toEqual([])
+			expect(get).not.toHaveBeenCalled()
+			const response = await request(`${path}?includeSimilar=1`)
+			expect(response.json().similar).toEqual(similar)
+			expect(stored.similar).toEqual(similar)
+			expect(stored.updatedAt).toEqual(updatedAt)
+			expect(updateOne.mock.calls[0][1]).toEqual({ $set: { similar } })
+			expect((await request(`${path}?includeSimilar=1`)).json().similar).toEqual(similar)
+			expect(get.mock.calls.map(([url]) => url)).toEqual([authorPage])
+		} finally {
+			Object.assign(AuthorModel, { collection: originalCollection })
+		}
+	})
 
 	test('keeps a stored author when a nameless contributor is not a book', async () => {
 		const get = spyOn(pooledAxios, 'get')
@@ -173,25 +214,23 @@ describe('Audnexus author metadata', () => {
 		expect(get).not.toHaveBeenCalled()
 	})
 
-	test.each([false, true])(
-		'scheduled refresh requests similar authors only when configured (%s)',
-		async (includeSimilar) => {
-			if (includeSimilar) {
-				setPerformanceConfig(
-					createTestPerformanceConfig({
-						SCHEDULER_AUTHOR_INCLUDE_SIMILAR: true,
-						JITTER_MS: { min: 0, max: 0 }
-					})
-				)
-			}
-			spyOn(AuthorModel, 'find').mockResolvedValueOnce([stored!]).mockResolvedValue([])
-			const get = upstream(similarPage)
-			const outcome = await new UpdateScheduler(null, createMockLogger()).updateAuthors()
-			expect(outcome).toEqual({ total: 1, updated: 1, gone: 0, failures: 0, unchanged: 0 })
-			expect(stored?.similar).toEqual(includeSimilar ? similar : parsedAuthor.similar)
-			expect(get.mock.calls.map(([url]) => url)).toEqual(
-				includeSimilar ? [catalog, authorPage] : [catalog]
-			)
-		}
-	)
+	test('scheduled author refresh uses only JSON even when recommendations are missing', async () => {
+		stored = { ...stored!, similar: [] }
+		spyOn(AuthorModel, 'find').mockResolvedValueOnce([stored]).mockResolvedValue([])
+		const get = upstream(similarPage)
+		const outcome = await new UpdateScheduler(null, createMockLogger()).updateAuthors()
+		expect(outcome).toEqual({ total: 1, updated: 1, gone: 0, failures: 0, unchanged: 0 })
+		expect(stored.similar).toEqual([])
+		expect(get.mock.calls.map(([url]) => url)).toEqual([catalog])
+	})
+
+	test('does not postpone a scheduled refresh when product identification fails', async () => {
+		spyOn(AuthorModel, 'find').mockResolvedValueOnce([stored!]).mockResolvedValue([])
+		spyOn(pooledAxios, 'get')
+			.mockResolvedValueOnce({ status: 200, data: { contributor_id: asin } })
+			.mockResolvedValueOnce({ status: 503, data: {} })
+		const outcome = await new UpdateScheduler(null, createMockLogger()).updateAuthors()
+		expect(outcome).toEqual({ total: 1, updated: 0, gone: 0, failures: 1, unchanged: 0 })
+		expect(AuthorModel.updateOne).not.toHaveBeenCalled()
+	})
 })

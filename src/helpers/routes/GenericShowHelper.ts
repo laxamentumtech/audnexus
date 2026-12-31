@@ -38,8 +38,9 @@ export interface ShowHelperOptions {
 	logger?: FastifyBaseLogger
 	/** Bypass the recency gate (the ratings backfill). */
 	forceUpdate?: boolean
-	/** Enrich an author with the optional Audible page list on an upstream fetch. */
-	includeSimilar?: boolean
+	/** Public author lookups only. Scheduled updates never load the author page. */
+	includeSimilar?: 'first' | 'missing'
+	allowGenreFallback?: boolean
 	/** Product already fetched by the multi-ASIN endpoint. */
 	prefetched?: PrefetchedApiProduct
 	/** History generation reserved before a batched fetch. */
@@ -92,7 +93,8 @@ export default class GenericShowHelper {
 	 * equal-projection short-circuit, where re-writing the field would
 	 * bypass the generation fence for no reason. */
 	historyDisposition?: 'accepted' | 'rejected' | 'stale' | 'transient'
-	private includeSimilar: boolean
+	protected readonly includeSimilar: ShowHelperOptions['includeSimilar']
+	private readonly allowGenreFallback: boolean
 	/** The history generation the last fetch was reserved under (history-
 	 * enabled books only): the pre-reserved batch generation when supplied,
 	 * otherwise the on-the-fly reservation. Repair jobs revalidate the
@@ -111,7 +113,8 @@ export default class GenericShowHelper {
 		this.type = type
 		this.logger = showOptions.logger
 		this.forceUpdate = showOptions.forceUpdate
-		this.includeSimilar = showOptions.includeSimilar ?? false
+		this.includeSimilar = showOptions.includeSimilar
+		this.allowGenreFallback = showOptions.allowGenreFallback ?? false
 		this.prefetched = showOptions.prefetched
 		this.reservedGeneration = showOptions.reservedGeneration
 		this.paprHelper = this.setupPaprHelper()
@@ -140,10 +143,10 @@ export default class GenericShowHelper {
 	): Promise<ApiAuthorProfile | ApiBook | ApiChapter | undefined> {
 		if (this.type === 'author') {
 			const helper = new AuthorApiHelper(this.asin, this.options.region, this.logger)
-			return helper.process(this.includeSimilar)
+			return helper.process(this.includeSimilar !== undefined && !this.originalData)
 		} else if (this.type === 'book') {
 			const helper = bookHelper ?? new BookApiHelper(this.asin, this.options.region, this.logger)
-			return helper.process(this.prefetched)
+			return helper.process(this.prefetched, this.allowGenreFallback)
 		} else {
 			const helper = new ChapterHelper(this.asin, this.options.region, this.logger)
 			return helper.process()

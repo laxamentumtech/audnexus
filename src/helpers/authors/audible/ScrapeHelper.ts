@@ -1,4 +1,5 @@
 import { load } from 'cheerio'
+import type { FastifyBaseLogger } from 'fastify'
 
 import { type ApiAuthorOnBook, ApiAuthorOnBookSchema } from '#config/types'
 import fetch from '#helpers/utils/fetchPlus'
@@ -19,7 +20,16 @@ class ScrapeHelper {
 		)
 	}
 
-	async process(): Promise<ApiAuthorOnBook[]> {
+	static async fetchList(asin: string, region: string, logger?: FastifyBaseLogger) {
+		try {
+			return await new ScrapeHelper(asin, region).process()
+		} catch {
+			logger?.warn(`Similar authors unavailable for ${asin} in region ${region}`)
+			return []
+		}
+	}
+
+	private async process(): Promise<ApiAuthorOnBook[]> {
 		const { data } = await fetch(this.url)
 		if (typeof data !== 'string') return []
 

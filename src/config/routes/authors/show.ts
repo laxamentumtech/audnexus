@@ -26,7 +26,12 @@ async function _show(fastify: FastifyInstance) {
 			if (!includeSimilar.success) routeHelper.throwBadQueryError('includeSimilar')
 			const helper = new AuthorShowHelper(asin, handler.options, redis, {
 				logger: request.log,
-				includeSimilar: includeSimilar.data === '1'
+				includeSimilar:
+					includeSimilar.data === '0'
+						? undefined
+						: includeSimilar.data === '1'
+							? 'missing'
+							: 'first'
 			})
 
 			// Call helper handler

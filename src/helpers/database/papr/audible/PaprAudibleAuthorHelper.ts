@@ -39,7 +39,13 @@ export default class PaprAudibleAuthorHelper {
 	 */
 	async create(): Promise<PaprAuthorReturn> {
 		try {
-			await AuthorModel.insertOne(this.authorData)
+			await AuthorModel.insertOne({
+				description: '',
+				genres: [],
+				image: '',
+				similar: [],
+				...this.authorData
+			})
 			return {
 				data: (await this.findOneWithProjection()).data,
 				modified: true
@@ -137,6 +143,19 @@ export default class PaprAudibleAuthorHelper {
 			data: data,
 			modified: false
 		}
+	}
+
+	/** Filling recommendations must not reset the metadata refresh clock. */
+	async fillMissingSimilar(similar: NonNullable<ApiAuthorProfile['similar']>) {
+		await AuthorModel.collection.updateOne(
+			{
+				asin: this.asin,
+				$or: [{ region: { $exists: false } }, { region: this.options.region }],
+				'similar.0': { $exists: false }
+			},
+			{ $set: { similar } }
+		)
+		return (await this.findOneWithProjection()).data
 	}
 
 	/**

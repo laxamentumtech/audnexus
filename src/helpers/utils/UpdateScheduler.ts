@@ -202,10 +202,7 @@ class UpdateScheduler {
 					asin,
 					{ region, update: '1' },
 					this.redis as unknown as FastifyRedis | null,
-					{
-						logger: this.logger,
-						includeSimilar: getPerformanceConfig().SCHEDULER_AUTHOR_INCLUDE_SIMILAR
-					}
+					{ logger: this.logger }
 				),
 			'author',
 			author,

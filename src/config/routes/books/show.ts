@@ -17,7 +17,10 @@ async function _show(fastify: FastifyInstance) {
 
 		// Setup Helper
 		const { redis } = fastify
-		const helper = new BookShowHelper(asin, handler.options, redis, { logger: request.log })
+		const helper = new BookShowHelper(asin, handler.options, redis, {
+			logger: request.log,
+			allowGenreFallback: true
+		})
 
 		// Call helper handler
 		return helper.handler()

@@ -225,6 +225,21 @@ describe('PaprAudibleBookHelper should', () => {
 			{ $unset: { ratingsBackfillSkip: '' } }
 		)
 	})
+	test('keeps stored metadata when an API refresh supplies only defaults for missing fields', async () => {
+		const partial = { ...parsedBook, isbn: '', runtimeLengthMin: 0 }
+		const defaults = ['isbn', 'runtimeLengthMin'] as const
+		helper.setData(partial, defaults)
+		mockIsEqualData.mockImplementationOnce((stored, incoming) => Bun.deepEquals(stored, incoming))
+		await expect(helper.createOrUpdate()).resolves.toEqual({ data: parsedBook, modified: false })
+		expect(mockNativeUpdateOne).not.toHaveBeenCalled()
+
+		helper.setData({ ...partial, title: 'Revised title' }, defaults)
+		await helper.createOrUpdate()
+		const fields = mockNativeUpdateOne.mock.calls[0][1][0].$set
+		expect(fields.title).toEqual({ $literal: 'Revised title' })
+		expect(fields).not.toHaveProperty('isbn')
+		expect(fields).not.toHaveProperty('runtimeLengthMin')
+	})
 	test('createOrUpdate needs to create', async () => {
 		const obj = { data: parsedBook, modified: true }
 		mockFindOne.mockResolvedValueOnce(null)

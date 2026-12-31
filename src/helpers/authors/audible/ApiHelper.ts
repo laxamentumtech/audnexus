@@ -52,22 +52,34 @@ class ApiHelper {
 		})
 	}
 
+	private httpFetchError(error: unknown, source: string): Error {
+		return new Error(ErrorMessageHTTPFetch(this.asin, fetchStatus(error), source), { cause: error })
+	}
+
 	/** A contributor 404 or nameless 200 stub cannot distinguish a book ASIN from a missing author. */
 	private async isBook(): Promise<boolean> {
+		let data: unknown
 		try {
-			const { data } = await fetch(
-				`${this.domain}/1.0/catalog/products/${this.asin}?response_groups=product_attrs`
-			)
-			const product = data?.product
-			if (!product) return false
-			const productAsin = product.asin ?? this.asin
-			return (
-				productAsin === this.asin &&
-				['MultiPartBook', 'SinglePartBook'].includes(product.content_delivery_type)
-			)
-		} catch {
-			return false
+			data = (
+				await fetch(
+					`${this.domain}/1.0/catalog/products/${this.asin}?response_groups=product_attrs`
+				)
+			).data
+		} catch (error) {
+			if (error instanceof UpstreamGoneError) throw error
+			if (fetchStatus(error) === 404) return false
+			throw this.httpFetchError(error, 'Audible product API')
 		}
+		const product = (
+			data as { product?: { asin?: string; content_delivery_type?: string } } | undefined
+		)?.product
+		if (!product) return false
+		const productAsin = product.asin ?? this.asin
+		return (
+			productAsin === this.asin &&
+			(product.content_delivery_type === 'MultiPartBook' ||
+				product.content_delivery_type === 'SinglePartBook')
+		)
 	}
 
 	private async rejectUnavailable(): Promise<never> {
@@ -85,11 +97,8 @@ class ApiHelper {
 			return (await fetch(this.requestUrl)).data
 		} catch (error) {
 			if (error instanceof UpstreamGoneError) throw error
-			const status = fetchStatus(error)
-			if (status === 404) return this.rejectUnavailable()
-			throw new Error(ErrorMessageHTTPFetch(this.asin, status, 'Audible contributor API'), {
-				cause: error
-			})
+			if (fetchStatus(error) === 404) return this.rejectUnavailable()
+			throw this.httpFetchError(error, 'Audible contributor API')
 		}
 	}
 
@@ -114,12 +123,8 @@ class ApiHelper {
 			...(tags?.length && { tags })
 		}
 		if (includeSimilar) {
-			try {
-				const similar = await new ScrapeHelper(this.asin, this.region).process()
-				if (similar.length > 0) profile.similar = similar
-			} catch {
-				this.logger?.warn(`Similar authors unavailable for ${this.asin} in region ${this.region}`)
-			}
+			const similar = await ScrapeHelper.fetchList(this.asin, this.region, this.logger)
+			if (similar.length) profile.similar = similar
 		}
 		return profile
 	}

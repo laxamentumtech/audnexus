@@ -21,6 +21,7 @@ import type {
 import {
 	EDITORIAL_FIELD_POLICIES,
 	GENRES_API_POLICY,
+	GENRES_HTML_POLICY,
 	RELEASE_DATE_ISSUE_POLICY,
 	RELEASE_DATE_RELEASE_POLICY,
 	TAGS_API_POLICY
@@ -154,6 +155,8 @@ export interface ObservationInputs {
 	copyrightYear: number | undefined
 	/** Nonempty mapped genres from the API path (empty when never mapped). */
 	apiGenres: ApiGenre[]
+	/** Source for the selected genre evidence. */
+	genreSource?: 'audible_api' | 'audible_html'
 	/** Mapped tags from the API path (`undefined` when the group was not
 	 * fetched; `[]` for an explicitly empty array). */
 	apiTags: ApiTag[] | undefined
@@ -175,6 +178,7 @@ export function buildFieldObservations(input: ObservationInputs): FieldObservati
 		product,
 		copyrightYear,
 		apiGenres,
+		genreSource = 'audible_api',
 		apiTags,
 		literatureTypeJustified,
 		seriesKeyPresent,
@@ -256,7 +260,12 @@ export function buildFieldObservations(input: ObservationInputs): FieldObservati
 	// returned" (evidence absent → omit, retain any old baseline), not an
 	// explicit "genres removed" observation — so no `ABSENT` is pushed here.
 	if (apiGenres.length > 0) {
-		push('genres', GENRES_API_POLICY, asValue(canonicalGenres(apiGenres)))
+		push(
+			'genres',
+			genreSource === 'audible_html' ? GENRES_HTML_POLICY : GENRES_API_POLICY,
+			asValue(canonicalGenres(apiGenres)),
+			genreSource
+		)
 	}
 
 	// Tags: same asymmetry as genres — `undefined` means the tags group

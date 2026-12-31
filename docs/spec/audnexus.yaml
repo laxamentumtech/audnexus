@@ -272,7 +272,7 @@ paths:
   '/books/{ASIN}':
     get:
       summary: The API returns a book.
-      description: The endpoint returns one book.
+      description: The endpoint returns one book. If the JSON catalog has no genres, Audnexus checks the book page for them.
       operationId: getBookById
       parameters:
         - name: update
@@ -1316,7 +1316,7 @@ paths:
   '/authors/{ASIN}':
     get:
       summary: The API returns an author.
-      description: The endpoint returns an author from Audible JSON. Similar authors can be fetched from the author page on request.
+      description: The first lookup checks Audible's author page for similar authors. Later lookups return the saved list. Scheduled refreshes use only the JSON catalog.
       operationId: getAuthorById
       parameters:
         - name: ASIN
@@ -1334,7 +1334,7 @@ paths:
             enum: ['0', '1']
         - name: includeSimilar
           in: query
-          description: Set to `1` to request similar authors on a cold fetch or an eligible refresh with `update=1`. This does not bypass the refresh age limit.
+          description: Set to `0` to skip the page on first lookup. Set to `1` to fetch a missing list for a stored author without `update=1`. A saved list is always returned.
           required: false
           schema:
             type: string
