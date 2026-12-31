@@ -34,7 +34,7 @@ import { ApiBookSchema, asin10Regex, AsinSchema } from '#config/types'
 import { parseArtworkReference } from '#helpers/books/audible/BookObservation'
 import type { ComparisonResult } from '#helpers/books/BookHistoryComparison'
 import { compareBookObservation } from '#helpers/books/BookHistoryComparison'
-import { buildEffectiveWrite } from '#helpers/database/bookWriteProjection'
+import { buildEffectiveWrite, isValidStoredGenres } from '#helpers/database/bookWriteProjection'
 import {
 	assertRequiredIndexes,
 	IndexRequirementError,
@@ -163,7 +163,7 @@ function genreSafeguardPasses(oldDoc: Document, newBook: ApiBook): boolean {
 	// An empty array is NO genre evidence: `Boolean([])` is true, and
 	// counting a stored `genres: []` as evidence would freeze genre-less
 	// legacy rows forever.
-	const oldHasGenres = Array.isArray(oldDoc.genres) && oldDoc.genres.length > 0
+	const oldHasGenres = isValidStoredGenres(oldDoc.genres) && oldDoc.genres.length > 0
 	const newHasGenres = Boolean(newBook.genres?.length)
 	// Neither side carries genre evidence: there is nothing to protect from
 	// being nuked. Rejecting here permanently froze legacy rows that never
@@ -586,7 +586,7 @@ export class BookHistoryStore {
 			if (
 				currentBook &&
 				!normBook.genres?.length &&
-				Array.isArray(currentBook.genres) &&
+				isValidStoredGenres(currentBook.genres) &&
 				currentBook.genres.length > 0
 			) {
 				// The splice brings in RAW stored genre objects: stored

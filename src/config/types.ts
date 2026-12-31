@@ -119,6 +119,11 @@ export const ApiRatingDistributionSchema = z.object({
 })
 export type ApiRatingDistribution = z.infer<typeof ApiRatingDistributionSchema>
 
+export const ApiGoodreadsSchema = z.object({
+	value: z.number(),
+	numRatings: z.number()
+})
+
 export const ApiRatingsSchema = z.object({
 	value: z.string(),
 	numRatings: z.number(),
@@ -126,7 +131,7 @@ export const ApiRatingsSchema = z.object({
 	distribution: ApiRatingDistributionSchema,
 	performanceDistribution: ApiRatingDistributionSchema.optional(),
 	storyDistribution: ApiRatingDistributionSchema.optional(),
-	goodreads: z.object({ value: z.number(), numRatings: z.number() }).optional()
+	goodreads: ApiGoodreadsSchema.optional()
 })
 export type ApiRatings = z.infer<typeof ApiRatingsSchema>
 

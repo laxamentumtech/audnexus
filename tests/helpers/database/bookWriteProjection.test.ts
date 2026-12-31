@@ -129,3 +129,122 @@ describe('buildEffectiveWrite ratings.goodreads retention', () => {
 		expect(book.ratings?.storyDistribution).toEqual(story)
 	})
 })
+
+describe('buildEffectiveWrite genre repair', () => {
+	const validGenre = { asin: '1234567890', name: 'Fiction', type: 'genre' }
+
+	test('keeps incoming empty genres over malformed stored genres', () => {
+		const { book, unset } = buildEffectiveWrite(
+			stored({ genres: null }),
+			incoming({ genres: [] }),
+			{}
+		)
+		expect(book.genres).toEqual([])
+		expect(unset).not.toContain('genres')
+	})
+
+	test('replaces invalid stored genre arrays with incoming empty genres', () => {
+		const { book } = buildEffectiveWrite(
+			stored({ genres: [{ asin: 'bad', name: 'Fiction', type: 'genre' }] }),
+			incoming({ genres: [] }),
+			{}
+		)
+		expect(book.genres).toEqual([])
+	})
+
+	test('retains valid stored genres when incoming genres is empty', () => {
+		const { book } = buildEffectiveWrite(
+			stored({ genres: [validGenre] }),
+			incoming({ genres: [] }),
+			{}
+		)
+		expect(book.genres).toEqual([validGenre])
+	})
+
+	test('unsets malformed stored genres when incoming genres is absent', () => {
+		const { book, unset } = buildEffectiveWrite(stored({ genres: null }), incoming(), {})
+		expect(book).not.toHaveProperty('genres')
+		expect(unset).toContain('genres')
+	})
+})
+
+describe('buildEffectiveWrite optional ratings validation', () => {
+	const distribution = { five: 1, four: 2, three: 3, two: 4, one: 5 }
+	const storedRatings = {
+		value: '4.5',
+		numRatings: 200,
+		numReviews: 10,
+		distribution
+	}
+	const incomingRatings = {
+		value: '4.6',
+		numRatings: 210,
+		numReviews: 11,
+		distribution
+	}
+
+	test('retains valid optional stored blocks and drops malformed ones', () => {
+		const { book } = buildEffectiveWrite(
+			stored({
+				ratings: {
+					...storedRatings,
+					goodreads,
+					performanceDistribution: null,
+					storyDistribution: { five: 1 }
+				}
+			}),
+			incoming({ ratings: incomingRatings }),
+			{}
+		)
+		expect(book.ratings?.goodreads).toEqual(goodreads)
+		expect(book.ratings).not.toHaveProperty('performanceDistribution')
+		expect(book.ratings).not.toHaveProperty('storyDistribution')
+	})
+
+	test('drops malformed stored goodreads', () => {
+		const { book } = buildEffectiveWrite(
+			stored({ ratings: { ...storedRatings, goodreads: null } }),
+			incoming({ ratings: incomingRatings }),
+			{}
+		)
+		expect(book.ratings).not.toHaveProperty('goodreads')
+	})
+
+	test('drops malformed stored optional blocks when incoming ratings are absent', () => {
+		const { book } = buildEffectiveWrite(
+			stored({
+				ratings: {
+					...storedRatings,
+					goodreads,
+					performanceDistribution: null,
+					storyDistribution: { five: 1 }
+				}
+			}),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book.ratings).toEqual({ ...storedRatings, goodreads })
+		expect(book.ratings).not.toHaveProperty('performanceDistribution')
+		expect(book.ratings).not.toHaveProperty('storyDistribution')
+	})
+
+	test('unsets a malformed stored ratings parent when incoming ratings are absent', () => {
+		const { book, unset } = buildEffectiveWrite(
+			stored({ ratings: null }),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book).not.toHaveProperty('ratings')
+		expect(unset).toContain('ratings')
+	})
+
+	test('unsets a schema-invalid stored ratings object when incoming ratings are absent', () => {
+		const { book, unset } = buildEffectiveWrite(
+			stored({ ratings: { ...storedRatings, value: null } }),
+			incoming({ title: 'New Title' }),
+			{}
+		)
+		expect(book).not.toHaveProperty('ratings')
+		expect(unset).toContain('ratings')
+	})
+})

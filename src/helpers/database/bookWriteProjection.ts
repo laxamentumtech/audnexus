@@ -5,14 +5,32 @@
 // so a row and its response never drift.
 
 import type { ApiBook } from '#config/types'
+import {
+	ApiGenreSchema,
+	ApiGoodreadsSchema,
+	ApiRatingDistributionSchema,
+	ApiRatingsSchema
+} from '#config/types'
 
 /** The series fields a persistence path may clear on explicit removal. */
 export const SERIES_FIELDS = ['seriesPrimary', 'seriesSecondary'] as const
 
+const storedGenresSchema = ApiGenreSchema.array()
+const optionalRatingSchemas = {
+	goodreads: ApiGoodreadsSchema,
+	performanceDistribution: ApiRatingDistributionSchema,
+	storyDistribution: ApiRatingDistributionSchema
+} as const
+
+/** Whether a stored genre list is safe to retain as genre evidence. */
+export function isValidStoredGenres(value: unknown): value is NonNullable<ApiBook['genres']> {
+	return storedGenresSchema.safeParse(value).success
+}
+
 export interface EffectiveWrite {
 	/** The complete book to $set (stored values present for evidence-free fields). */
 	book: ApiBook
-	/** Series keys to $unset (explicit removal evidence only). */
+	/** Keys to $unset (series removals and malformed stored genre repairs). */
 	unset: string[]
 }
 
@@ -26,13 +44,16 @@ export interface SeriesRemovalEvidence {
  * Build the effective write object for one book update.
  *
  * Retention rules:
- * - `genres`: nonempty incoming genres replace stored; empty/absent
- *   incoming keeps stored (never nuke genres on an empty API result).
+ * - `genres`: nonempty incoming genres replace stored; empty incoming
+ *   keeps schema-valid stored genres, or repairs malformed stored genres
+ *   with the incoming empty list; a silent incoming book unsets malformed
+ *   stored genres.
  * - `tags`: key present replaces (including explicit `[]`); key absent
  *   keeps stored.
- * - `ratings`: incoming absent keeps stored; incoming present without
- *   Goodreads merges stored Goodreads into it; otherwise incoming
- *   replaces.
+ * - `ratings`: incoming present retains only schema-valid stored optional
+ *   blocks (Goodreads, performance, and story distributions) for omitted
+ *   sub-fields; incoming absent keeps schema-valid stored blocks and drops
+ *   malformed ones. A malformed stored ratings parent is unset.
  * - `rating`: incoming omitted keeps stored; incoming present replaces.
  * - `seriesPrimary`/`seriesSecondary`: a field with explicit removal
  *   evidence is deleted and listed in `unset`; a field without removal
@@ -53,14 +74,26 @@ export function buildEffectiveWrite(
 		...(stored as unknown as Record<string, unknown> | undefined),
 		...defined
 	}
+	const unset: string[] = []
+	const storedGenres = stored?.genres
 
-	// Genres: empty/absent incoming keeps stored genres. A stored `[]` is a
+	// Genres: empty/absent incoming keeps valid stored genres. A stored `[]` is a
 	// real key the database retains, so it stays in the projection (an
 	// equal-object short-circuit can't diverge from the row) — only a
-	// stored row without the key drops it.
+	// stored row without the key drops it. Malformed stored genres are not
+	// retention evidence: an incoming empty list repairs them, and a silent
+	// incoming book unsets them.
 	if (Array.isArray(defined.genres) && defined.genres.length === 0) {
-		if (Array.isArray(stored?.genres)) effective.genres = stored.genres
-		else delete effective.genres
+		if (isValidStoredGenres(storedGenres)) effective.genres = storedGenres
+		else if (storedGenres === undefined) delete effective.genres
+		else effective.genres = defined.genres
+	} else if (
+		defined.genres === undefined &&
+		storedGenres !== undefined &&
+		!isValidStoredGenres(storedGenres)
+	) {
+		if ('genres' in effective) unset.push('genres')
+		delete effective.genres
 	}
 
 	// Ratings: incoming without a sub-field keeps the stored value for
@@ -69,26 +102,60 @@ export function buildEffectiveWrite(
 	// and `goodreads` when the incoming ratings omit them, so the
 	// effective write must carry them forward too — otherwise an
 	// identical refresh compares unequal and rewrites the same values.
+	// Only schema-valid stored blocks are retained; malformed legacy values
+	// must not poison an otherwise valid incoming ratings object.
+	const storedRatingsValue = stored?.ratings
+	const storedRatings =
+		storedRatingsValue &&
+		typeof storedRatingsValue === 'object' &&
+		!Array.isArray(storedRatingsValue)
+			? (storedRatingsValue as Record<string, unknown>)
+			: undefined
 	if (defined.ratings !== undefined) {
 		const incomingRatings = defined.ratings as Record<string, unknown>
-		const storedRatings = stored?.ratings as Record<string, unknown> | undefined
 		if (storedRatings) {
 			const retained: Record<string, unknown> = {}
-			for (const field of ['goodreads', 'performanceDistribution', 'storyDistribution']) {
-				if (incomingRatings[field] === undefined && storedRatings[field] !== undefined) {
-					retained[field] = storedRatings[field]
+			for (const field of ['goodreads', 'performanceDistribution', 'storyDistribution'] as const) {
+				const storedValue = storedRatings[field]
+				if (
+					incomingRatings[field] === undefined &&
+					storedValue !== undefined &&
+					optionalRatingSchemas[field].safeParse(storedValue).success
+				) {
+					retained[field] = storedValue
 				}
 			}
 			if (Object.keys(retained).length > 0) {
 				effective.ratings = { ...incomingRatings, ...retained }
 			}
 		}
+	} else if (storedRatings) {
+		const sanitized: Record<string, unknown> = { ...storedRatings }
+		let changed = false
+		for (const field of ['goodreads', 'performanceDistribution', 'storyDistribution'] as const) {
+			const storedValue = sanitized[field]
+			if (
+				storedValue !== undefined &&
+				!optionalRatingSchemas[field].safeParse(storedValue).success
+			) {
+				delete sanitized[field]
+				changed = true
+			}
+		}
+		if (ApiRatingsSchema.safeParse(sanitized).success) {
+			if (changed) effective.ratings = sanitized
+		} else {
+			if ('ratings' in effective) unset.push('ratings')
+			delete effective.ratings
+		}
+	} else if (storedRatingsValue !== undefined) {
+		if ('ratings' in effective) unset.push('ratings')
+		delete effective.ratings
 	}
 
 	// Series: per-field explicit removal evidence deletes and unsets only
 	// the removed keys; a value-declared series coexists with an absent
 	// sibling.
-	const unset: string[] = []
 	for (const field of SERIES_FIELDS) {
 		if (seriesRemoval[field]) {
 			if (field in effective) unset.push(field)
