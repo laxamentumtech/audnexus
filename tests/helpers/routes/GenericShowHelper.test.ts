@@ -25,8 +25,8 @@ const mockReserveGeneration = mock(() => Promise.resolve(7))
 const mockPersistObservation = mock(() =>
 	Promise.resolve({ data: null, modified: false, disposition: 'accepted' as const })
 )
-const mockStitchProcess = mock(() => Promise.resolve(undefined))
-let mockStitchObservation: BookObservation | undefined = undefined
+const mockBookApiProcess = mock(() => Promise.resolve(undefined))
+let mockBookApiObservation: BookObservation | undefined = undefined
 
 mock.module('#config/papr', () => ({
 	bookHistoryStore: {
@@ -35,7 +35,6 @@ mock.module('#config/papr', () => ({
 	}
 }))
 
-const stitchConstructorArgs: unknown[][] = []
 // Shared fetch fixture: a released book (no pre-order transient path) plus
 // the history evidence the fetched instance reports after a success.
 const apiBook = {
@@ -58,13 +57,10 @@ const observation: BookObservation = {
 	artwork: []
 }
 
-mock.module('#helpers/books/audible/StitchHelper', () => ({
-	default: class StitchHelper {
-		constructor(...args: unknown[]) {
-			stitchConstructorArgs.push(args)
-		}
-		process = () => mockStitchProcess()
-		getHistoryObservation = () => mockStitchObservation
+mock.module('#helpers/books/audible/ApiHelper', () => ({
+	default: class BookApiHelper {
+		process = mockBookApiProcess
+		getHistoryObservation = () => mockBookApiObservation
 	}
 }))
 
@@ -550,10 +546,9 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		spyOn(helper.redisHelper, 'findOne').mockResolvedValue(null)
 		mockReserveGeneration.mockClear()
 		mockPersistObservation.mockClear()
-		mockStitchProcess.mockClear()
-		mockStitchProcess.mockResolvedValue(apiBook)
-		mockStitchObservation = observation
-		stitchConstructorArgs.length = 0
+		mockBookApiProcess.mockClear()
+		mockBookApiProcess.mockResolvedValue(apiBook)
+		mockBookApiObservation = observation
 	})
 
 	afterEach(() => {
@@ -585,7 +580,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		// fetch and the observation persisted under it.
 		expect(mockReserveGeneration).toHaveBeenCalledTimes(1)
 		expect(mockReserveGeneration).toHaveBeenCalledWith(asin, region)
-		expect(mockStitchProcess).toHaveBeenCalledTimes(1)
+		expect(mockBookApiProcess).toHaveBeenCalledTimes(1)
 		expect(mockPersistObservation).toHaveBeenCalledTimes(1)
 		expect(mockPersistObservation).toHaveBeenCalledWith({
 			asin,
@@ -623,7 +618,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 	})
 
 	test('preserves stored genres when the API returns no category ladders', async () => {
-		// Regression (skipHtml background passes): the stored book carries
+		// Regression (JSON-only refreshes): the stored book carries
 		// genres, the fresh ladder-less API response carries none, and the
 		// title changed. The store's genre preservation (persistObservation
 		// merges stored genres into a genre-less incoming book) makes the
@@ -654,7 +649,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 			genres: storedWithGenres.genres
 		} as ApiBook
 		spyOn(helper, 'getDataFromPapr').mockResolvedValue(storedWithGenres)
-		mockStitchProcess.mockResolvedValue(genrelessFresh)
+		mockBookApiProcess.mockResolvedValue(genrelessFresh)
 		// The store accepted the genre-preserving merge (see
 		// persistObservation's genre preservation): a real write of the
 		// changed field.
@@ -708,13 +703,8 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		}
 	)
 
-	test('forwards skipHtml, prefetched, and a pre-reserved generation to the history path', async () => {
-		// Background passes (the ratings backfill) supply skipHtml, a
-		// prefetched product, and a generation reserved BEFORE the batched
-		// fetch: the history-enabled path must pass all three through to
-		// the StitchHelper that consumes the fetch session, and persist
-		// under the supplied generation instead of reserving a new one
-		// (a later reservation would reorder the fence).
+	test('uses the batch product and its pre-reserved generation', async () => {
+		// The batch holds an earlier fetch reservation than this helper.
 		const prefetched = {
 			product: apiResponse.product,
 			responseGroups: ['rating'],
@@ -725,7 +715,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 			{ region, seedAuthors: undefined, update: '1' },
 			null,
 			'book',
-			{ logger: mockLogger, skipHtml: true, prefetched, reservedGeneration: 12 }
+			{ logger: mockLogger, prefetched, reservedGeneration: 12 }
 		)
 		optionsHelper.originalData = bookWithoutProjection
 		spyOn(optionsHelper, 'isUpdatedRecently').mockReturnValue(false)
@@ -741,17 +731,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		const result = (await optionsHelper.handler()) as ApiBook
 
 		expect(result).toBe(storedBook)
-		// The history-enabled StitchHelper received the forwarded options
-		// (constructor: asin, region, options).
-		expect(stitchConstructorArgs).toHaveLength(1)
-		const [, , stitchOptions] = stitchConstructorArgs[0] as [
-			string,
-			string,
-			{ skipHtml?: boolean; prefetched?: unknown; captureHistory?: boolean }
-		]
-		expect(stitchOptions.skipHtml).toBe(true)
-		expect(stitchOptions.prefetched).toBe(prefetched)
-		expect(stitchOptions.captureHistory).toBe(true)
+		expect(mockBookApiProcess).toHaveBeenCalledWith(prefetched)
 		// The pre-reserved generation is used: no new reservation, and the
 		// observation persists under generation 12.
 		expect(mockReserveGeneration).not.toHaveBeenCalled()
@@ -772,7 +752,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 			requestedType: 'book',
 			actualType: 'SinglePartIssue'
 		})
-		mockStitchProcess.mockRejectedValue(fetchError)
+		mockBookApiProcess.mockRejectedValue(fetchError)
 
 		let error: unknown
 		try {
@@ -796,7 +776,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 	})
 
 	test('missing observation → legacy persist path with warning', async () => {
-		mockStitchObservation = undefined
+		mockBookApiObservation = undefined
 
 		spyOn(helper.paprHelper, 'createOrUpdate').mockResolvedValue({ data: apiBook, modified: true })
 		spyOn(helper, 'getDataWithProjection').mockResolvedValue(apiBook)
@@ -811,7 +791,7 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		expect(mockReserveGeneration).toHaveBeenCalledTimes(1)
 		expect(mockPersistObservation).not.toHaveBeenCalled()
 		expect(setDataSpy).toHaveBeenCalledTimes(1)
-		expect(setDataSpy).toHaveBeenCalledWith(apiBook)
+		expect(setDataSpy).toHaveBeenCalledWith(apiBook, undefined)
 		expect(helper.paprHelper.createOrUpdate).toHaveBeenCalledTimes(1)
 		expect(setOneSpy).toHaveBeenCalledTimes(1)
 		expect(setOneSpy).toHaveBeenCalledWith(apiBook)
@@ -819,107 +799,6 @@ describe('GenericShowHelper history-enabled persist dispositions', () => {
 		expect(mockLogger.warn).toHaveBeenCalledTimes(1)
 		const warnMessage = (mockLogger.warn as ReturnType<typeof mock>).mock.calls[0][0] as string
 		expect(warnMessage).toBe(`History evidence missing for ${asin}; persisting via legacy path.`)
-	})
-})
-
-describe('GenericShowHelper skipHtml passthrough', () => {
-	const asin = 'B079LRSMNN'
-	const region = 'us'
-	let mockLogger: FastifyBaseLogger
-	const savedEnv = process.env.BOOK_HISTORY_ENABLED
-
-	beforeEach(() => {
-		mockLogger = createMockLogger()
-		stitchConstructorArgs.length = 0
-	})
-
-	afterEach(() => {
-		if (savedEnv === undefined) delete process.env.BOOK_HISTORY_ENABLED
-		else process.env.BOOK_HISTORY_ENABLED = savedEnv
-	})
-
-	test('passes skipHtml to the history-enabled StitchHelper', async () => {
-		// Background passes set skipHtml: the product page only adds
-		// genres and would 404/503 per row. The history path must forward
-		// the flag to the fetch consumer it constructs (captureHistory true).
-		process.env.BOOK_HISTORY_ENABLED = 'true'
-		const helper = new GenericShowHelper(
-			asin,
-			{ region, seedAuthors: undefined, update: '1' },
-			null,
-			'book',
-			{ logger: mockLogger, skipHtml: true }
-		)
-		helper.originalData = bookWithoutProjection
-		spyOn(helper, 'isUpdatedRecently').mockReturnValue(false)
-		spyOn(helper, 'getDataFromPapr').mockResolvedValue(bookWithoutProjection)
-		spyOn(helper.redisHelper, 'findOne').mockResolvedValue(null)
-		mockStitchProcess.mockResolvedValue(apiBook)
-		mockStitchObservation = observation
-		mockPersistObservation.mockResolvedValue({
-			data: apiBook,
-			modified: true,
-			disposition: 'accepted'
-		})
-		spyOn(helper, 'getDataWithProjection').mockResolvedValue(apiBook)
-
-		await helper.updateActions()
-
-		expect(stitchConstructorArgs).toHaveLength(1)
-		const [, , stitchOptions] = stitchConstructorArgs[0] as [
-			string,
-			string,
-			{
-				logger?: FastifyBaseLogger
-				captureHistory?: boolean
-				skipHtml?: boolean
-				prefetched?: unknown
-			}
-		]
-		expect(stitchOptions.logger).toBe(mockLogger)
-		expect(stitchOptions.captureHistory).toBe(true)
-		expect(stitchOptions.skipHtml).toBe(true)
-		expect(stitchOptions.prefetched).toBeUndefined()
-	})
-
-	test('passes skipHtml to the non-history getNewData StitchHelper', async () => {
-		// History disabled: createOrUpdateData builds its own StitchHelper
-		// through getNewData (captureHistory false); the flag must reach it.
-		// Set the flag explicitly (not rely on it being unset) so an
-		// inherited `true` cannot route the test down the history path.
-		process.env.BOOK_HISTORY_ENABLED = 'false'
-		const helper = new GenericShowHelper(
-			asin,
-			{ region, seedAuthors: undefined, update: '1' },
-			null,
-			'book',
-			{ logger: mockLogger, skipHtml: true }
-		)
-		helper.originalData = bookWithoutProjection
-		spyOn(helper, 'isUpdatedRecently').mockReturnValue(false)
-		spyOn(helper, 'getDataFromPapr').mockResolvedValue(bookWithoutProjection)
-		spyOn(helper.redisHelper, 'findOne').mockResolvedValue(null)
-		mockStitchProcess.mockResolvedValue(apiBook)
-		spyOn(helper.paprHelper, 'createOrUpdate').mockResolvedValue({ data: apiBook, modified: true })
-		spyOn(helper, 'getDataWithProjection').mockResolvedValue(apiBook)
-
-		await helper.updateActions()
-
-		expect(stitchConstructorArgs).toHaveLength(1)
-		const [, , stitchOptions] = stitchConstructorArgs[0] as [
-			string,
-			string,
-			{
-				logger?: FastifyBaseLogger
-				captureHistory?: boolean
-				skipHtml?: boolean
-				prefetched?: unknown
-			}
-		]
-		expect(stitchOptions.logger).toBe(mockLogger)
-		expect(stitchOptions.captureHistory).toBeUndefined()
-		expect(stitchOptions.skipHtml).toBe(true)
-		expect(stitchOptions.prefetched).toBeUndefined()
 	})
 })
 

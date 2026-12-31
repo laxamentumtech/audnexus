@@ -4,7 +4,11 @@ import BookModel, { BookDocument } from '#config/models/Book'
 import { ApiBook, ApiBookSchema, ApiQueryString } from '#config/types'
 import { isBookDocument } from '#config/typing/checkers'
 import { PaprBookDocumentReturn, PaprBookReturn, PaprDeleteReturn } from '#config/typing/papr'
-import { buildEffectiveWrite, buildEvidenceOnlyWrite } from '#helpers/database/bookWriteProjection'
+import {
+	type BookDefaultedField,
+	buildEffectiveWrite,
+	buildEvidenceOnlyWrite
+} from '#helpers/database/bookWriteProjection'
 import getErrorMessage from '#helpers/utils/getErrorMessage'
 import SharedHelper from '#helpers/utils/shared'
 import {
@@ -18,6 +22,7 @@ import {
 export default class PaprAudibleBookHelper {
 	asin: string
 	bookData!: ApiBook
+	private defaultedFields?: readonly BookDefaultedField[]
 	options: ApiQueryString
 	sharedHelper = new SharedHelper()
 	logger?: FastifyBaseLogger
@@ -112,8 +117,9 @@ export default class PaprAudibleBookHelper {
 	/**
 	 * Set bookData in the class object
 	 */
-	setData(bookData: ApiBook) {
+	setData(bookData: ApiBook, defaultedFields?: readonly BookDefaultedField[]) {
 		this.bookData = bookData
+		this.defaultedFields = defaultedFields
 	}
 
 	/**
@@ -163,7 +169,7 @@ export default class PaprAudibleBookHelper {
 
 		// Update
 		if (this.options.update === '1' && data) {
-			const { book: effective } = buildEffectiveWrite(data, this.bookData, {})
+			const { book: effective } = buildEffectiveWrite(data, this.bookData, {}, this.defaultedFields)
 			// If the effective write is the exact same row return right away.
 			// A malformed-ratings row is EXCLUDED from the fast path: the
 			// equality compares the sanitized projections, where the stored
@@ -231,7 +237,7 @@ export default class PaprAudibleBookHelper {
 			// snapshot. The equality check in createOrUpdate() already
 			// uses the full effective write, so the short-circuit is
 			// unchanged.
-			const evidence = buildEvidenceOnlyWrite(this.bookData)
+			const evidence = buildEvidenceOnlyWrite(this.bookData, this.defaultedFields)
 			// Write the OBSERVED rating fields as a pipeline MERGE against
 			// the stored `ratings` object: a concurrent Goodreads change is
 			// not clobbered and a concurrent addition is not erased when

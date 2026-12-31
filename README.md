@@ -11,9 +11,9 @@
 
 ## Start with AudiobookDB
 
-Audnexus does not curate metadata; it normalizes provider data, such as converting Audible's HTML to text, without editorial correction. Audible and other providers have duplicates, misspellings, and inconsistent values, and delisted products can be hard to find. [AudiobookDB](https://audiobookdb.org) curates and corrects records, maintains the data, and applies standards to titles and credits. Start new projects there. Audnexus stays online for existing integrations.
+Audnexus does not curate metadata. It converts descriptions from Audible's JSON to plain text without correcting the source. Audible and other providers have duplicates, misspellings, and inconsistent values, and delisted products can be hard to find. [AudiobookDB](https://audiobookdb.org) curates and corrects records, maintains the data, and applies standards to titles and credits. Start new projects there. Audnexus stays online for existing integrations.
 
-Audnexus is the legacy, self-hosted HTTP API for audiobook metadata. It combines Audible's API and product pages into consistent records for media servers and metadata-provider plugins. A client can retrieve what it needs in one or two API calls. MongoDB stores records, and Redis can cache responses. Optional history records metadata and artwork changes as revisions.
+Audnexus is the legacy, self-hosted HTTP API for audiobook metadata. It normalizes Audible's JSON for media servers and metadata-provider plugins. A client can retrieve what it needs in one or two API calls. MongoDB stores records, and Redis can cache responses. Optional history records metadata and artwork changes as revisions.
 
 ## About
 
@@ -79,6 +79,8 @@ Audnexus prepares its database, collection validators, and required indexes at s
 
 The [API reference](https://audnex.us/) describes book, author, chapter, search, history, artwork, health, and metrics endpoints. It also lists supported regions and request parameters. The [OpenAPI source](docs/spec/audnexus.yaml) is in this repository.
 
+Use `GET /authors/{ASIN}?includeSimilar=1` to request Audible's "Listeners also enjoy" list when Audnexus first fetches the author. For a stored author, also pass `update=1`. Refreshes still honor `UPDATE_THRESHOLD`. Ordinary requests and `update=1` alone do not fetch the author page. If the page has no usable list, Audnexus keeps the last stored list, if any. Author tags from Audible's JSON appear in `tags`, separate from any stored `genres`.
+
 Typed errors and rate-limit errors use an `error` object with a code, message, and optional details. Some routes return their own error shapes. A rate-limit response, for example, is:
 
 ```json
@@ -106,7 +108,7 @@ The `details` field can be omitted or `null`. Other status-bearing errors can us
 
 ## Deployment
 
-MongoDB is required for every deployment. Redis is optional for an API-only deployment, but the worker and scheduled updates require `REDIS_URL`. The API uses an in-process rate limiter without control Redis. Chapter requests require registered Audible device credentials: `ADP_TOKEN` and `PRIVATE_KEY`. See the [Audible registration guide](https://audible.readthedocs.io/en/latest/auth/register.html).
+MongoDB is required for every deployment. Redis is optional for an API-only deployment, but the worker and scheduled updates require `REDIS_URL`. The API uses an in-process rate limiter without control Redis. Chapter requests use Audible's public metadata endpoint and need no Audible account or registered device.
 
 ### Build an image from source
 
@@ -186,7 +188,6 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. |
 | `TRUSTED_PROXIES` | `127.0.0.1` plus fetched Cloudflare ranges | Comma-separated trusted proxy IP addresses or CIDR ranges. Add your proxy address when it is not loopback. |
 | `DEFAULT_REGION` | `us` | Default region for batch processing. |
-| `ADP_TOKEN`, `PRIVATE_KEY` | Unset | Registered Audible device credentials for chapters. |
 | `MAX_REQUESTS` | `100` | Maximum requests per minute per source. Compose defaults to `300`. |
 
 ### Scheduling and performance
@@ -197,6 +198,7 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `UPDATE_INTERVAL_AUTHORS` | `UPDATE_INTERVAL` (else `30`) | Days between author update passes. `0` disables only the author schedule. |
 | `UPDATE_INTERVAL_BOOKS` | `UPDATE_INTERVAL` (else `30`) | Days between book update passes. `0` disables only the book schedule. |
 | `UPDATE_INTERVAL_CHAPTERS` | `30` | Days between chapter update passes. `0` disables the chapter schedule. |
+| `SCHEDULER_AUTHOR_INCLUDE_SIMILAR` | `false` | Set to `true` on the worker to fetch similar authors during enabled author refresh passes. This does not enable the author schedule. |
 | `UPDATE_THRESHOLD` | `7` | Minimum age in days before checking a document for updates again. |
 | `RATE_LIMIT_COOLDOWN_BASE_MS` | `120000` | Initial inter-item cooldown after consecutive rate-limit responses. |
 | `RATE_LIMIT_COOLDOWN_MAX_MS` | `7200000` | Maximum adaptive cooldown in milliseconds. |
@@ -325,7 +327,7 @@ bun run test:indexes:docker
 RUN_LIVE_TESTS=true bun run test:live
 ```
 
-The default test command writes coverage to `coverage/`. `bun run test:indexes` runs the non-Docker index suites. `bun run test:indexes:docker` runs the Docker-backed replica-set integration suite. Live tests contact Audible and are disabled unless `RUN_LIVE_TESTS=true`. Chapter live tests also need `ADP_TOKEN` and `PRIVATE_KEY`. See the [live test guide](tests/live/README.md). For history integration tests, use `bun run test:history`.
+The default test command writes coverage to `coverage/`. `bun run test:indexes` runs the non-Docker index suites. `bun run test:indexes:docker` runs the Docker-backed replica-set integration suite. Live tests contact Audible and are disabled unless `RUN_LIVE_TESTS=true`. See the [live test guide](tests/live/README.md). For history integration tests, use `bun run test:history`.
 
 To generate HTML from the checked-in OpenAPI source, run `bun run build-docs`. This writes `docs/index.html`. The checked-in HTML and spec carry an older version label, so use the [live API reference](https://audnex.us/) or a release's documentation asset for published docs.
 

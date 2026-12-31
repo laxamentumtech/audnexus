@@ -7,14 +7,13 @@ import {
 	canonicalGenres,
 	canonicalTags,
 	composeObservation,
-	composeTimestamps,
 	isBookSeriesContentType,
 	isLiteratureTypeJustified,
 	type ObservationInputs,
 	parseArtworkReference,
 	type RawProduct,
-	seriesEvidence,
-	withGenresField} from '#helpers/books/audible/BookObservation'
+	seriesEvidence
+} from '#helpers/books/audible/BookObservation'
 
 const now = new Date('2026-10-01T12:00:00.000Z')
 
@@ -376,31 +375,6 @@ describe('literature type and series helpers', () => {
 })
 
 describe('composition helpers', () => {
-	test('composeTimestamps picks the html receipt when present', () => {
-		const html = new Date('2026-10-01T12:00:05.000Z')
-		expect(composeTimestamps(now, html)).toEqual({
-			observedAt: html,
-			apiReceivedAt: now,
-			htmlReceivedAt: html
-		})
-		expect(composeTimestamps(now)).toEqual({
-			observedAt: now,
-			apiReceivedAt: now,
-			htmlReceivedAt: undefined
-		})
-	})
-
-	test('withGenresField replaces by policy and drops empty genres', () => {
-		const fields = [
-			{ field: 'title' as const, policy: 'editorial:title:v1', value: { state: 'value' as const, value: 't' }, source: 'audible_api' as const }
-		]
-		const api = withGenresField(fields, [{ asin: '1111111111', name: 'G', type: 'L' }], 'audible_api')
-		expect(api.find((f) => f.field === 'genres')?.policy).toBe('genres:api:v1')
-		const html = withGenresField(fields, [{ asin: '1111111111', name: 'G', type: 'L' }], 'audible_html')
-		expect(html.find((f) => f.field === 'genres')?.policy).toBe('genres:html:v1')
-		expect(withGenresField(fields, [], 'audible_api')).toEqual(fields)
-	})
-
 	test('composeObservation assembles the envelope', () => {
 		const obs = composeObservation(
 			{

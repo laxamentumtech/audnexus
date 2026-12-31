@@ -21,7 +21,6 @@ import type {
 import {
 	EDITORIAL_FIELD_POLICIES,
 	GENRES_API_POLICY,
-	GENRES_HTML_POLICY,
 	RELEASE_DATE_ISSUE_POLICY,
 	RELEASE_DATE_RELEASE_POLICY,
 	TAGS_API_POLICY
@@ -252,7 +251,7 @@ export function buildFieldObservations(input: ObservationInputs): FieldObservati
 		}
 	}
 
-	// Genres: API-mapped, canonicalized (StitchHelper may supersede).
+	// Genres: API-mapped and canonicalized.
 	// Intentional asymmetry: an empty `apiGenres` means "no categories
 	// returned" (evidence absent → omit, retain any old baseline), not an
 	// explicit "genres removed" observation — so no `ABSENT` is pushed here.
@@ -328,35 +327,6 @@ export function seriesEvidence(
 	if (!Array.isArray(series)) return { present: false, outcome: 'unavailable' }
 	if (series.length === 0) return { present: true, outcome: 'absent' }
 	return { present: true, outcome: selected ? 'selected' : 'failed' }
-}
-
-/** Compose the observation's timestamp fields. */
-export function composeTimestamps(
-	apiReceivedAt: Date,
-	htmlReceivedAt?: Date
-): {
-	observedAt: Date
-	apiReceivedAt: Date
-	htmlReceivedAt?: Date
-} {
-	const hasHtml = htmlReceivedAt !== undefined
-	return {
-		observedAt: hasHtml ? htmlReceivedAt : apiReceivedAt,
-		apiReceivedAt,
-		...(hasHtml && { htmlReceivedAt })
-	}
-}
-
-/** Replace/insert the genres field with the supplied (stitched) value. */
-export function withGenresField(
-	fields: FieldObservation[],
-	genres: ApiGenre[],
-	source: 'audible_api' | 'audible_html'
-): FieldObservation[] {
-	const policy = source === 'audible_html' ? GENRES_HTML_POLICY : GENRES_API_POLICY
-	const rest = fields.filter((f) => f.field !== 'genres')
-	if (genres.length === 0) return rest
-	return [...rest, { field: 'genres', policy, value: asValue(canonicalGenres(genres)), source }]
 }
 
 /** Assemble a full observation from captured evidence. */

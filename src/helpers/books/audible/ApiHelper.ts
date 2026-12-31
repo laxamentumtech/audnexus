@@ -23,12 +23,12 @@ import {
 	FallbackAudibleProduct,
 	fallbackShape
 } from '#config/types'
+import type { PrefetchedApiProduct } from '#helpers/books/audible/ApiBatchHelper'
 import { buildProductQuery, REQUESTED_IMAGE_SIZES } from '#helpers/books/audible/apiParams'
 import {
 	buildArtworkReferences,
 	buildFieldObservations,
 	composeObservation,
-	composeTimestamps,
 	isLiteratureTypeJustified,
 	RawProduct,
 	seriesEvidence
@@ -36,6 +36,7 @@ import {
 import literatureTypeFromProduct from '#helpers/books/audible/literatureType'
 import { mapAudibleTags, parseGoodreadsRating } from '#helpers/books/audible/metadataMapping'
 import { fetchStatus, fetchWithTagsFallback } from '#helpers/books/audible/responseGroups'
+import type { BookDefaultedField } from '#helpers/database/bookWriteProjection'
 import { ContentTypeMismatchError, NotFoundError } from '#helpers/errors/ApiErrors'
 import cleanupDescription from '#helpers/utils/cleanupDescription'
 import fetch from '#helpers/utils/fetchPlus'
@@ -230,7 +231,7 @@ class ApiHelper {
 		if (!this.audibleResponse) throw new Error(ErrorMessageNoData(this.asin, 'ApiHelper'))
 
 		// Set category ladders to class variable
-		this.categories = this.audibleResponse.category_ladders.map(({ ladder }) => ladder)
+		this.categories = (this.audibleResponse.category_ladders ?? []).map(({ ladder }) => ladder)
 	}
 
 	/**
@@ -395,7 +396,7 @@ class ApiHelper {
 	private captureHistoryEvidence(jsonResponse: AudibleProduct | undefined): void {
 		if (!this.captureHistory || !this.audibleResponse || !this.apiReceivedAt) return
 		const product = this.audibleResponse
-		const ladders: AudibleCategory[][] = product.category_ladders.map(({ ladder }) =>
+		const ladders: AudibleCategory[][] = (product.category_ladders ?? []).map(({ ladder }) =>
 			ladder.map((c) => ({ ...c }))
 		)
 		this.historyEvidence = {
@@ -449,7 +450,8 @@ class ApiHelper {
 		})
 		this.observation = composeObservation(
 			{
-				...composeTimestamps(this.historyEvidence.apiReceivedAt),
+				observedAt: this.historyEvidence.apiReceivedAt,
+				apiReceivedAt: this.historyEvidence.apiReceivedAt,
 				responseGroups: this.historyEvidence.responseGroups,
 				requestedRenditions: this.historyEvidence.requestedRenditions
 			},
@@ -457,6 +459,22 @@ class ApiHelper {
 			buildArtworkReferences(evidence.product.product_images)
 		)
 		return this.observation
+	}
+
+	/** Public defaults fill cold results, but do not replace stored values on refresh. */
+	get defaultedFields(): BookDefaultedField[] | undefined {
+		const product = this.audibleResponse
+		if (!product) return undefined
+		const fields: BookDefaultedField[] = []
+		if (product.merchandising_summary === undefined) fields.push('description')
+		if (product.publisher_summary === undefined) fields.push('summary')
+		if (product.isbn === undefined) fields.push('isbn')
+		if (product.narrators === undefined) fields.push('narrators')
+		if (product.runtime_length_min === undefined) fields.push('runtimeLengthMin')
+		if (!isLiteratureTypeJustified(product.category_ladders, product.thesaurus_subject_keywords)) {
+			fields.push('literatureType')
+		}
+		return fields.length ? fields : undefined
 	}
 
 	/**
@@ -572,18 +590,15 @@ class ApiHelper {
 		return json
 	}
 
-	/**
-	 * Accept a product already fetched by the multi-ASIN endpoint.
-	 *
-	 * The batch product is byte-identical to the single-product `product`
-	 * object for the same response groups, so callers pass it straight into
-	 * `parseResponse({ product, response_groups })`. Recording the receipt
-	 * time here keeps history evidence timestamps meaningful when the batch
-	 * response (one receipt for up to 50 products) is the source.
-	 */
-	acceptPrefetchedProduct(product: AudibleProduct['product'], receivedAt: Date): void {
-		this.audibleResponse = product
-		if (this.captureHistory) this.apiReceivedAt = receivedAt
+	/** Parse the same product shape for a live request or a multi-ASIN result. */
+	async process(prefetched?: PrefetchedApiProduct): Promise<ApiBook> {
+		if (!prefetched) return this.parseResponse(await this.fetchBook())
+
+		if (this.captureHistory) this.apiReceivedAt = prefetched.receivedAt
+		return this.parseResponse({
+			product: prefetched.product,
+			response_groups: prefetched.responseGroups
+		})
 	}
 
 	/**

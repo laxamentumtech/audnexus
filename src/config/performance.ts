@@ -43,6 +43,8 @@ export const PerformanceConfigSchema = z.object({
 	/** Enable parallel UpdateScheduler - HIGH RISK, requires feature flag */
 	USE_PARALLEL_SCHEDULER: z.boolean().default(false),
 
+	SCHEDULER_AUTHOR_INCLUDE_SIMILAR: z.boolean().default(false),
+
 	/** Enable HTTP connection pooling for API calls */
 	USE_CONNECTION_POOLING: z.boolean().default(true),
 
@@ -192,6 +194,8 @@ export function createPerformanceConfig(): PerformanceConfig {
 
 	return PerformanceConfigSchema.parse({
 		USE_PARALLEL_SCHEDULER: parseBoolean(process.env.USE_PARALLEL_SCHEDULER) ?? false,
+		SCHEDULER_AUTHOR_INCLUDE_SIMILAR:
+			parseBoolean(process.env.SCHEDULER_AUTHOR_INCLUDE_SIMILAR) ?? false,
 		USE_CONNECTION_POOLING: parseBoolean(process.env.USE_CONNECTION_POOLING) ?? true,
 		USE_COMPACT_JSON: parseBoolean(process.env.USE_COMPACT_JSON) ?? true,
 		USE_SORTED_KEYS: parseBoolean(process.env.USE_SORTED_KEYS) ?? false,
@@ -219,6 +223,7 @@ export function createPerformanceConfig(): PerformanceConfig {
  */
 export const DEFAULT_PERFORMANCE_CONFIG: Readonly<PerformanceConfig> = {
 	USE_PARALLEL_SCHEDULER: false,
+	SCHEDULER_AUTHOR_INCLUDE_SIMILAR: false,
 	USE_CONNECTION_POOLING: true,
 	USE_COMPACT_JSON: true,
 	USE_SORTED_KEYS: false,

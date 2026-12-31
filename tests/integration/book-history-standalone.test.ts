@@ -1906,7 +1906,7 @@ run('BookHistoryStore against a replica set', () => {
 		delete product.series
 		delete product.publication_name
 		// With AUDIBLE_BATCH_SIZE=1 the backfill takes the per-book path, so
-		// the REAL StitchHelper/ApiHelper fetches a SINGLE product
+		// the real API helper fetches a SINGLE product
 		// (`response.data.product`), not the bulk `{ products: [...] }` shape.
 		mockFetch.mockClear()
 		mockFetch.mockResolvedValue({

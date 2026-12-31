@@ -16,10 +16,10 @@ import {
 	ApiChapterSchema,
 	ApiQueryString
 } from '#config/types'
-import ScrapeHelper from '#helpers/authors/audible/ScrapeHelper'
+import AuthorApiHelper from '#helpers/authors/audible/ApiHelper'
 import type { PrefetchedApiProduct } from '#helpers/books/audible/ApiBatchHelper'
+import BookApiHelper from '#helpers/books/audible/ApiHelper'
 import ChapterHelper from '#helpers/books/audible/ChapterHelper'
-import StitchHelper from '#helpers/books/audible/StitchHelper'
 import PaprAudibleAuthorHelper from '#helpers/database/papr/audible/PaprAudibleAuthorHelper'
 import PaprAudibleBookHelper from '#helpers/database/papr/audible/PaprAudibleBookHelper'
 import PaprAudibleChapterHelper from '#helpers/database/papr/audible/PaprAudibleChapterHelper'
@@ -38,8 +38,8 @@ export interface ShowHelperOptions {
 	logger?: FastifyBaseLogger
 	/** Bypass the recency gate (the ratings backfill). */
 	forceUpdate?: boolean
-	/** Skip the product-page HTML scrape (background passes). */
-	skipHtml?: boolean
+	/** Enrich an author with the optional Audible page list on an upstream fetch. */
+	includeSimilar?: boolean
 	/** Product already fetched by the multi-ASIN endpoint. */
 	prefetched?: PrefetchedApiProduct
 	/** History generation reserved before a batched fetch. */
@@ -58,7 +58,7 @@ export default class GenericShowHelper {
 	logger?: FastifyBaseLogger
 	forceUpdate?: boolean
 	/** Product already fetched by the multi-ASIN endpoint; consumed once by
-	 * the next StitchHelper creation instead of a per-book HTTP request. */
+	 * the book API helper instead of a per-book HTTP request. */
 	prefetched?: PrefetchedApiProduct
 	/** History generation reserved before a batched fetch. Reusing it keeps
 	 * the fence ordered by fetch start, not by when the batch result was
@@ -92,10 +92,7 @@ export default class GenericShowHelper {
 	 * equal-projection short-circuit, where re-writing the field would
 	 * bypass the generation fence for no reason. */
 	historyDisposition?: 'accepted' | 'rejected' | 'stale' | 'transient'
-	/** Skip the product-page HTML scrape. Set by background passes: the page
-	 * only contributes genres/tags, which the API already supplies when it
-	 * returns category ladders, and ladder-less legacy rows answer 404/503. */
-	skipHtml: boolean
+	private includeSimilar: boolean
 	/** The history generation the last fetch was reserved under (history-
 	 * enabled books only): the pre-reserved batch generation when supplied,
 	 * otherwise the on-the-fly reservation. Repair jobs revalidate the
@@ -114,13 +111,13 @@ export default class GenericShowHelper {
 		this.type = type
 		this.logger = showOptions.logger
 		this.forceUpdate = showOptions.forceUpdate
-		this.skipHtml = showOptions.skipHtml ?? false
+		this.includeSimilar = showOptions.includeSimilar ?? false
 		this.prefetched = showOptions.prefetched
 		this.reservedGeneration = showOptions.reservedGeneration
 		this.paprHelper = this.setupPaprHelper()
 		this.redisHelper = new RedisHelper(redis, type, asin, options.region, this.logger)
 		this.schema = this.setupSchema()
-		this.sharedHelper = new SharedHelper(this.logger)
+		this.sharedHelper = new SharedHelper()
 	}
 
 	/**
@@ -138,17 +135,15 @@ export default class GenericShowHelper {
 	 * @returns {Promise<ApiAuthorProfile | ApiBook | ApiChapter | undefined>}
 	 * @throws {Error} Invalid type
 	 */
-	getNewData(): Promise<ApiAuthorProfile | ApiBook | ApiChapter | undefined> {
+	getNewData(
+		bookHelper?: BookApiHelper
+	): Promise<ApiAuthorProfile | ApiBook | ApiChapter | undefined> {
 		if (this.type === 'author') {
-			const helper = new ScrapeHelper(this.asin, this.options.region, this.logger)
-			return helper.process()
+			const helper = new AuthorApiHelper(this.asin, this.options.region, this.logger)
+			return helper.process(this.includeSimilar)
 		} else if (this.type === 'book') {
-			const helper = new StitchHelper(this.asin, this.options.region, {
-				logger: this.logger,
-				skipHtml: this.skipHtml,
-				prefetched: this.prefetched
-			})
-			return helper.process()
+			const helper = bookHelper ?? new BookApiHelper(this.asin, this.options.region, this.logger)
+			return helper.process(this.prefetched)
 		} else {
 			const helper = new ChapterHelper(this.asin, this.options.region, this.logger)
 			return helper.process()
@@ -234,19 +229,17 @@ export default class GenericShowHelper {
 	 */
 	async createOrUpdateData(): Promise<ApiAuthorProfile | ApiBook | ApiChapter | undefined> {
 		// 1. Place the new data into the paprHelper. History-enabled book
-		// fetches run through the same StitchHelper instance that is the
+		// fetches run through the same API helper that is the
 		// final consumer of the fetch session: its generation is reserved
 		// before the fetch (a failed fetch consumes it, establishing no
 		// resources) and its evidence is read after a success.
-		let stitchHelper: StitchHelper | null = null
+		const captureHistory = this.type === 'book' && isBookHistoryEnabled()
+		const bookHelper =
+			this.type === 'book'
+				? new BookApiHelper(this.asin, this.options.region, this.logger, captureHistory)
+				: undefined
 		let generation: number | undefined
-		if (this.type === 'book' && isBookHistoryEnabled()) {
-			stitchHelper = new StitchHelper(this.asin, this.options.region, {
-				logger: this.logger,
-				captureHistory: true,
-				skipHtml: this.skipHtml,
-				prefetched: this.prefetched
-			})
+		if (captureHistory) {
 			generation =
 				this.reservedGeneration ??
 				(await bookHistoryStore.reserveGeneration(this.asin, this.options.region))
@@ -258,7 +251,7 @@ export default class GenericShowHelper {
 			// fetch.
 			this.reservedGeneration = generation
 		}
-		const newData = stitchHelper ? await stitchHelper.process() : await this.getNewData()
+		const newData = await this.getNewData(bookHelper)
 		this.freshData = newData
 		// Special handling for chapter undefined
 		if (this.type == 'chapter' && !newData) return undefined
@@ -279,11 +272,18 @@ export default class GenericShowHelper {
 			return newData
 		}
 
-		if (this.type === 'book' && stitchHelper && generation !== undefined) {
-			return await this.persistBookWithHistory(stitchHelper, generation, newData as ApiBook)
+		if (bookHelper && generation !== undefined) {
+			return await this.persistBookWithHistory(bookHelper, generation, newData as ApiBook)
 		}
 
-		this.paprHelper.setData(newData as never)
+		if (bookHelper) {
+			;(this.paprHelper as PaprAudibleBookHelper).setData(
+				newData as ApiBook,
+				bookHelper.defaultedFields
+			)
+		} else {
+			this.paprHelper.setData(newData as never)
+		}
 		// Chapter-undefined already returned above; other types always resolve
 		// data on a fresh fetch.
 		return await this.persistFreshData()
@@ -321,13 +321,13 @@ export default class GenericShowHelper {
 	 * then the redis cache.
 	 */
 	private async persistBookWithHistory(
-		stitchHelper: StitchHelper,
+		bookHelper: BookApiHelper,
 		generation: number,
 		newData: ApiBook
 	): Promise<ApiBook> {
 		this.persistedGeneration = generation
 		const region = this.options.region
-		const observation = stitchHelper.getHistoryObservation()
+		const observation = bookHelper.getHistoryObservation()
 		if (!observation) {
 			// Failed to produce evidence on a resolved fetch (e.g. response
 			// without parsed product evidence). The reserved generation is
@@ -335,7 +335,8 @@ export default class GenericShowHelper {
 			// through the ordinary papr path, which retains the legacy
 			// write behavior for this run.
 			this.logger?.warn(`History evidence missing for ${this.asin}; persisting via legacy path.`)
-			this.paprHelper.setData(newData as never)
+			const paprHelper = this.paprHelper as PaprAudibleBookHelper
+			paprHelper.setData(newData, bookHelper.defaultedFields)
 			return (await this.persistFreshData()) as ApiBook
 		}
 		const result = await bookHistoryStore.persistObservation({
@@ -343,6 +344,7 @@ export default class GenericShowHelper {
 			region,
 			generation,
 			book: newData,
+			defaultedFields: bookHelper.defaultedFields,
 			observation
 		})
 		if (result.disposition === 'rejected') {

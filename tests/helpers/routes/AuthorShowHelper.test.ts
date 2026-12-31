@@ -6,7 +6,7 @@ const mockPaprFindOne = mock()
 const mockPaprFindOneWithProjection = mock()
 const mockPaprCreateOrUpdate = mock()
 const mockPaprFindByName = mock()
-const mockScrapeProcess = mock()
+const mockAuthorProcess = mock()
 const mockRedisFindOne = mock()
 const mockRedisFindOrCreate = mock()
 const mockRedisSetOne = mock()
@@ -29,9 +29,9 @@ mock.module('#helpers/database/papr/audible/PaprAudibleAuthorHelper', () => ({
 	}
 }))
 
-mock.module('#helpers/authors/audible/ScrapeHelper', () => ({
-	default: class ScrapeHelper {
-		process = mockScrapeProcess
+mock.module('#helpers/authors/audible/ApiHelper', () => ({
+	default: class AuthorApiHelper {
+		process = mockAuthorProcess
 	}
 }))
 
@@ -85,7 +85,7 @@ beforeEach(() => {
 	helper = new AuthorShowHelper(asin, { region: 'us', update: undefined }, null)
 	mockPaprCreateOrUpdate.mockResolvedValue({ data: parsedAuthor, modified: true })
 	mockPaprFindOne.mockResolvedValue({ data: authorWithoutProjection, modified: false })
-	mockScrapeProcess.mockResolvedValue(parsedAuthor)
+	mockAuthorProcess.mockResolvedValue(parsedAuthor)
 	mockRedisFindOrCreate.mockResolvedValue(parsedAuthor)
 	mockPaprFindOneWithProjection.mockResolvedValue({ data: parsedAuthor, modified: false })
 	spyOn(helper.sharedHelper, 'sortObjectByKeys').mockReturnValue(parsedAuthor)
@@ -142,7 +142,7 @@ describe('AuthorShowHelper should', () => {
 		mockPaprCreateOrUpdate.mockResolvedValue({ data: parsedAuthor, modified: true })
 		mockPaprFindOne.mockResolvedValue({ data: authorWithoutProjection, modified: false })
 		mockPaprFindOneWithProjection.mockResolvedValue({ data: parsedAuthor, modified: false })
-		mockScrapeProcess.mockResolvedValue(parsedAuthor)
+		mockAuthorProcess.mockResolvedValue(parsedAuthor)
 		spyOn(helper.sharedHelper, 'sortObjectByKeys').mockReturnValue(parsedAuthor)
 		spyOn(helper.sharedHelper, 'isRecentlyUpdated').mockReturnValue(false)
 		await expect(helper.handler()).resolves.toStrictEqual(parsedAuthor)

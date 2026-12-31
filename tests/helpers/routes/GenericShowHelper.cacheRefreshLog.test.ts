@@ -26,8 +26,8 @@ const mockReserveGeneration = mock(() => Promise.resolve(7))
 const mockPersistObservation = mock(() =>
 	Promise.resolve({ data: null, modified: false, disposition: 'accepted' as const })
 )
-const mockStitchProcess = mock(() => Promise.resolve(undefined))
-let mockStitchObservation: BookObservation | undefined = undefined
+const mockBookApiProcess = mock(() => Promise.resolve(undefined))
+let mockBookApiObservation: BookObservation | undefined = undefined
 
 mock.module('#config/papr', () => ({
 	bookHistoryStore: {
@@ -36,10 +36,10 @@ mock.module('#config/papr', () => ({
 	}
 }))
 
-mock.module('#helpers/books/audible/StitchHelper', () => ({
-	default: class StitchHelper {
-		process = () => mockStitchProcess()
-		getHistoryObservation = () => mockStitchObservation
+mock.module('#helpers/books/audible/ApiHelper', () => ({
+	default: class BookApiHelper {
+		process = () => mockBookApiProcess()
+		getHistoryObservation = () => mockBookApiObservation
 	}
 }))
 
@@ -101,9 +101,9 @@ describe('GenericShowHelper history cache refresh failure emits one log line (re
 			modified: true,
 			disposition: 'accepted'
 		})
-		mockStitchProcess.mockClear()
-		mockStitchProcess.mockResolvedValue(storedBook)
-		mockStitchObservation = observation
+		mockBookApiProcess.mockClear()
+		mockBookApiProcess.mockResolvedValue(storedBook)
+		mockBookApiObservation = observation
 	})
 
 	afterEach(() => {

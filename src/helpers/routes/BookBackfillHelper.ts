@@ -384,7 +384,6 @@ export default class BookBackfillHelper {
 							// Ratings come from the API; the product page only
 							// adds genres and would cost a 404/503 round trip
 							// per row.
-							skipHtml: true,
 							prefetched: prefetched.get(bookPrefetchedKey),
 							// Only a CONSUMED prefetched product may reuse the
 							// batch's pre-reserved generation: the reservation

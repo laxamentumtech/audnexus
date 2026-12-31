@@ -254,7 +254,7 @@ describe('PaprAudibleBookHelper should', () => {
 		await expect(helper.createOrUpdate()).resolves.toEqual(obj)
 	})
 	test('createOrUpdate preserves stored genres when the incoming book has none', async () => {
-		// Regression (skipHtml background passes): a stored book with
+		// Regression (JSON-only refreshes): a stored book with
 		// genres is re-fetched as a genre-less product (no category
 		// ladders, no HTML scrape). The stored genres must be preserved
 		// so the remaining changed fields persist through the genre
@@ -285,7 +285,7 @@ describe('PaprAudibleBookHelper should', () => {
 	})
 	test('createOrUpdate does not clobber concurrent genres on a genre-less update', async () => {
 		// Concurrent-refresh regression: the stored row carries genres A,
-		// the incoming book is genre-less (a skipHtml background pass),
+		// the incoming book is genre-less (a JSON-only refresh),
 		// and a concurrent genre refresh stores genres B on the row
 		// BEFORE update() re-reads it (the fresh read the effective
 		// write is rebuilt against), so the write carries the fresh

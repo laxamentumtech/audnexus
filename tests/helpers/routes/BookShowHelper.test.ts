@@ -5,7 +5,7 @@ const mockBookFind = mock()
 const mockPaprFindOne = mock()
 const mockPaprFindOneWithProjection = mock()
 const mockPaprCreateOrUpdate = mock()
-const mockStitchProcess = mock()
+const mockBookApiProcess = mock()
 const mockRedisFindOne = mock()
 const mockRedisFindOrCreate = mock()
 const mockRedisSetOne = mock()
@@ -28,9 +28,9 @@ mock.module('#helpers/database/papr/audible/PaprAudibleBookHelper', () => ({
 	}
 }))
 
-mock.module('#helpers/books/audible/StitchHelper', () => ({
-	default: class StitchHelper {
-		process = mockStitchProcess
+mock.module('#helpers/books/audible/ApiHelper', () => ({
+	default: class BookApiHelper {
+		process = mockBookApiProcess
 	}
 }))
 
@@ -93,7 +93,7 @@ beforeEach(() => {
 	)
 	mockPaprCreateOrUpdate.mockResolvedValue({ data: parsedBook, modified: true })
 	mockPaprFindOne.mockResolvedValue({ data: bookWithoutProjection, modified: false })
-	mockStitchProcess.mockResolvedValue(parsedBook)
+	mockBookApiProcess.mockResolvedValue(parsedBook)
 	mockRedisFindOrCreate.mockResolvedValue(parsedBook)
 	mockPaprFindOneWithProjection.mockResolvedValue({ data: parsedBook, modified: false })
 	mockFetchPlus.mockImplementation(() => Promise.resolve({ status: 200 } as AxiosResponse))
@@ -130,7 +130,7 @@ describe('BookShowHelper should', () => {
 		helper.originalData = bookWithoutProjectionUpdatedNow
 		await expect(helper.updateActions()).resolves.toStrictEqual(parsedBook)
 		// Recency gate bypassed: the upstream fetch actually ran
-		expect(mockStitchProcess).toHaveBeenCalled()
+		expect(mockBookApiProcess).toHaveBeenCalled()
 	})
 
 	test('isUpdatedRecently returns false if no originalData is present', () => {
@@ -152,7 +152,7 @@ describe('BookShowHelper should', () => {
 		mockPaprFindOne.mockResolvedValue({ data: bookWithoutProjection, modified: false })
 		mockPaprCreateOrUpdate.mockResolvedValue({ data: parsedBook, modified: true })
 		mockPaprFindOneWithProjection.mockResolvedValue({ data: parsedBook, modified: false })
-		mockStitchProcess.mockResolvedValue(parsedBook)
+		mockBookApiProcess.mockResolvedValue(parsedBook)
 		spyOn(helper.sharedHelper, 'sortObjectByKeys').mockReturnValue(parsedBook)
 		spyOn(helper.sharedHelper, 'isRecentlyUpdated').mockReturnValue(false)
 		await expect(helper.handler()).resolves.toStrictEqual(parsedBook)

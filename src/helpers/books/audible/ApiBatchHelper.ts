@@ -11,7 +11,7 @@ import fetch from '#helpers/utils/fetchPlus'
 import { regions } from '#static/regions'
 
 /** A product fetched by the multi-ASIN endpoint, ready to hand to
- * `ApiHelper.acceptPrefetchedProduct`/`StitchHelper`. */
+ * `ApiHelper.process`. */
 export interface PrefetchedApiProduct {
 	product: AudibleProduct['product']
 	responseGroups: string[]

@@ -6,7 +6,6 @@ import { regions } from '#static/regions'
 export const ErrorMessageHTTPFetch = (asin: string, error: number | undefined, source: string) =>
 	`An error occured while fetching data from ${source}. Response: ${error}, ASIN: ${asin}`
 // Missing environment variable
-export const ErrorMessageMissingEnv = (env: string) => `Missing environment variable(s): ${env}`
 // Missing Class object data
 export const ErrorMessageNoData = (asin: string, source: string) =>
 	`No input data from ${source} for ASIN: ${asin}`
@@ -40,8 +39,6 @@ export const ErrorMessageValidationFailed = (asin: string, reason: string) =>
 export const ErrorMessageRequiredKey = (asin: string, key: string, source: string) =>
 	`Required key '${key}' does not ${source} in Audible API response for ASIN ${asin}`
 // Sorting error
-export const ErrorMessageSort = (asin: string) =>
-	`An error occurred while sorting book json: ${asin}`
 
 // CRUD errors
 // Create error
@@ -77,11 +74,7 @@ export const ErrorMessageMissingOriginal = (asin: string, type: string) =>
 
 // Notices for Helpers
 // Falling back to scraper response for chapters
-export const NoticeChaptersFallback = (asin: string) =>
-	`API response has no category ladders for chapters, falling back to scraper response for ASIN: ${asin}`
 // Genre not available
-export const NoticeGenreNotAvailable = (asin: string, index: number) =>
-	`Genre ${index} not available for ASIN: ${asin}`
 // Updating Asin in DB
 export const NoticeUpdateAsin = (asin: string, type: string) => `Updating ${type} ASIN ${asin}`
 // Running scheduled update task

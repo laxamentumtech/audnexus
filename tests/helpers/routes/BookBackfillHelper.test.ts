@@ -266,10 +266,6 @@ describe('BookBackfillHelper should', () => {
 			expect(args[3]).toEqual(
 				expect.objectContaining({ forceUpdate: true })
 			)
-			// Ratings come from the API; the backfill skips the HTML scrape.
-			expect(args[3]).toEqual(
-				expect.objectContaining({ skipHtml: true })
-			)
 		}
 		expect(showConstructorArgs[0][1]).toEqual({ region: 'us', update: '1' })
 		expect(showConstructorArgs[1][1]).toEqual({ region: 'uk', update: '1' })

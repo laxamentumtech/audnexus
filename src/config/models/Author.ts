@@ -1,6 +1,7 @@
 import { schema, types } from 'papr'
 
 import papr from '#config/papr'
+import { ApiTagTypeSchema } from '#config/types'
 import { regionRegex, regions } from '#static/regions'
 
 const authorSchema = schema(
@@ -36,6 +37,13 @@ const authorSchema = schema(
 			types.object({
 				asin: types.string(),
 				name: types.string({ required: true })
+			})
+		),
+		tags: types.array(
+			types.object({
+				tagId: types.string({ required: true }),
+				name: types.string({ required: true }),
+				type: types.enum(ApiTagTypeSchema.options, { required: true })
 			})
 		)
 	},

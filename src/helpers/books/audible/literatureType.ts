@@ -337,7 +337,7 @@ export default function literatureTypeFromProduct(
 	region: string
 ): LiteratureType {
 	const table = LITERATURE_TABLES[region] ?? LITERATURE_TABLES['us']
-	if (categoryLadders.length > 0) {
+	if (categoryLadders?.length) {
 		const matches = categoryLadders.some(({ ladder }) => {
 			const root = ladder[0]?.name
 			if (!root) return false

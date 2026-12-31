@@ -13,7 +13,7 @@ export function isUpstreamGoneRedirect(responseUrl: string | undefined): boolean
 /** Terminal "the upstream page does not exist" signal: never retried, never
  * relaxed/raised through the adaptive cooldown, and excluded from later update
  * passes by the scheduler (see UpdateScheduler.markChecked). Subclasses
- * NotFoundError so GenericShowHelper/StitchHelper rethrow it unchanged. */
+ * NotFoundError so GenericShowHelper rethrow it unchanged. */
 export class UpstreamGoneError extends NotFoundError {
 	constructor(url: string) {
 		super(ErrorMessageUpstreamGone(url), { code: 'UPSTREAM_GONE' })
