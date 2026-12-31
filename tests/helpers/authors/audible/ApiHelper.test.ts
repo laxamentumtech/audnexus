@@ -66,26 +66,57 @@ test('explicit enrichment parses only the real page list', async () => {
 	expect(profile.similar).toEqual(authorParsedB00G0WYW92.similar)
 })
 
-test.each([false, true])(
-	'uses JSON to distinguish a missing author from a book (%s)',
-	async (book) => {
-		const get = spyOn(pooledAxios, 'get')
-			.mockRejectedValueOnce({ response: { status: 404 } })
-			.mockImplementation(async () => {
-				if (book)
-					return {
-						status: 200,
-						data: { product: { asin, content_delivery_type: 'SinglePartBook' } }
-					}
-				throw { response: { status: 404 } }
-			})
-		const error = book
-			? { statusCode: 400, details: { requestedType: 'author', actualType: 'book' } }
-			: { statusCode: 404, details: { code: 'REGION_UNAVAILABLE' } }
-		await expect(new ApiHelper(asin, 'us').process(true)).rejects.toMatchObject(error)
-		expect(get.mock.calls.map(([url]) => new URL(url).hostname)).toEqual([
-			'api.audible.com',
-			'api.audible.com'
-		])
-	}
-)
+test.each([
+	[404, 'SinglePartBook', 400],
+	[200, 'MultiPartBook', 400],
+	[200, 'PodcastParent', 404],
+	[404, null, 404]
+])('contributor %s with product %s returns %s', async (status, type, statusCode) => {
+	const get = spyOn(pooledAxios, 'get')
+	if (status === 404) get.mockRejectedValueOnce({ response: { status } })
+	else get.mockResolvedValueOnce({ status, data: { contributor: { contributor_id: asin } } })
+	if (type)
+		get.mockResolvedValueOnce({
+			status: 200,
+			data: { product: { asin, content_delivery_type: type } }
+		})
+	else get.mockRejectedValueOnce({ response: { status: 404 } })
+	const details =
+		statusCode === 400
+			? { requestedType: 'author', actualType: 'book' }
+			: { code: 'REGION_UNAVAILABLE' }
+	await expect(new ApiHelper(asin, 'us').process(true)).rejects.toMatchObject({
+		statusCode,
+		details
+	})
+	expect(get.mock.calls.map(([url]) => new URL(url).hostname)).toEqual([
+		'api.audible.com',
+		'api.audible.com'
+	])
+	expect(new URL(get.mock.calls[1][0]).searchParams.get('response_groups')).toBe('product_attrs')
+})
+
+test('treats a missing product asin as the requested asin', async () => {
+	const get = spyOn(pooledAxios, 'get')
+		.mockResolvedValueOnce({ status: 200, data: { contributor: { contributor_id: asin } } })
+		.mockResolvedValueOnce({
+			status: 200,
+			data: { product: { content_delivery_type: 'MultiPartBook' } }
+		})
+	await expect(new ApiHelper(asin, 'us').process()).rejects.toMatchObject({
+		statusCode: 400,
+		details: { requestedType: 'author', actualType: 'book' }
+	})
+	expect(get).toHaveBeenCalledTimes(2)
+})
+
+test('rejects a mismatched contributor id without a product lookup', async () => {
+	const get = spyOn(pooledAxios, 'get').mockResolvedValue({
+		status: 200,
+		data: { contributor: { contributor_id: 'B000000000' } }
+	})
+	await expect(new ApiHelper(asin, 'us').process()).rejects.toThrow(
+		`An error occurred while parsing Audible contributor API. ASIN: ${asin}`
+	)
+	expect(get).toHaveBeenCalledTimes(1)
+})

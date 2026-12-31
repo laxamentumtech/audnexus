@@ -617,7 +617,11 @@ export class BookHistoryStore {
 				// An invalid legacy row may need a required default to become readable.
 				oldApi
 					? defaultedFields
-					: defaultedFields?.filter((field) => storedSource?.[field] !== undefined)
+					: defaultedFields?.filter(
+							(field) =>
+								storedSource?.[field] !== undefined &&
+								ApiBookSchema.shape[field].safeParse(storedSource[field]).success
+						)
 			)
 			if (currentBook && oldApi && deepEqualBook(oldApi, writeBook)) {
 				// Equal public projection is still an accepted

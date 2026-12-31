@@ -52,20 +52,32 @@ class ApiHelper {
 		})
 	}
 
-	/** A contributor 404 alone cannot distinguish a book ASIN from a missing author. */
+	/** A contributor 404 or nameless 200 stub cannot distinguish a book ASIN from a missing author. */
 	private async isBook(): Promise<boolean> {
 		try {
 			const { data } = await fetch(
-				`${this.domain}/1.0/catalog/products/${this.asin}?response_groups=product_details`
+				`${this.domain}/1.0/catalog/products/${this.asin}?response_groups=product_attrs`
 			)
 			const product = data?.product
+			if (!product) return false
+			const productAsin = product.asin ?? this.asin
 			return (
-				product?.asin === this.asin &&
+				productAsin === this.asin &&
 				['MultiPartBook', 'SinglePartBook'].includes(product.content_delivery_type)
 			)
 		} catch {
 			return false
 		}
+	}
+
+	private async rejectUnavailable(): Promise<never> {
+		if (await this.isBook()) {
+			throw new ContentTypeMismatchError(
+				ErrorMessageContentTypeMismatch(this.asin, 'book', 'author'),
+				{ asin: this.asin, requestedType: 'author', actualType: 'book' }
+			)
+		}
+		throw this.unavailable()
 	}
 
 	private async fetchProfile(): Promise<unknown> {
@@ -74,15 +86,7 @@ class ApiHelper {
 		} catch (error) {
 			if (error instanceof UpstreamGoneError) throw error
 			const status = fetchStatus(error)
-			if (status === 404) {
-				if (await this.isBook()) {
-					throw new ContentTypeMismatchError(
-						ErrorMessageContentTypeMismatch(this.asin, 'book', 'author'),
-						{ asin: this.asin, requestedType: 'author', actualType: 'book' }
-					)
-				}
-				throw this.unavailable()
-			}
+			if (status === 404) return this.rejectUnavailable()
 			throw new Error(ErrorMessageHTTPFetch(this.asin, status, 'Audible contributor API'), {
 				cause: error
 			})
@@ -96,7 +100,7 @@ class ApiHelper {
 		}
 		const { name: rawName, bio, profile_image_url, tags: rawTags } = parsed.data
 		const name = NameSchema.safeParse(typeof rawName === 'string' ? rawName.trim() : rawName)
-		if (!name.success) throw this.unavailable()
+		if (!name.success) return this.rejectUnavailable()
 		const description =
 			typeof bio === 'string' ? cleanupDescription(htmlToText(bio, { wordwrap: false })).trim() : ''
 		const image = ProfileImageSchema.safeParse(profile_image_url)

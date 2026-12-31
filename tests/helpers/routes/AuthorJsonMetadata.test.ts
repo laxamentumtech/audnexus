@@ -137,20 +137,29 @@ describe('Audnexus author metadata', () => {
 		}
 	)
 
-	test.each([
-		[{ contributor_id: asin }, 200],
-		[{ contributor_id: 'B00G0WYW92', name: 'Another Author' }, 500],
-		[{ name: 'No ID' }, 500]
-	])(
-		'does not replace an existing author with incomplete or mismatched JSON',
-		async (contributor, status) => {
+	test('keeps a stored author when a nameless contributor is not a book', async () => {
+		const get = spyOn(pooledAxios, 'get')
+			.mockResolvedValueOnce({ status: 200, data: { contributor: { contributor_id: asin } } })
+			.mockRejectedValue({ response: { status: 404 } })
+		const response = await request(`${path}?includeSimilar=1&update=1`)
+		expect(response.statusCode).toBe(200)
+		expect(response.json()).toEqual({ ...parsedAuthor, tags })
+		expect(AuthorModel.updateOne).not.toHaveBeenCalled()
+		expect(get.mock.calls.map(([url]) => url)).toEqual([
+			catalog,
+			`https://api.audible.com/1.0/catalog/products/${asin}?response_groups=product_attrs`
+		])
+	})
+
+	test.each([{ contributor_id: 'B00G0WYW92', name: 'Another Author' }, { name: 'No ID' }])(
+		'does not replace an existing author with a missing or mismatched contributor ID',
+		async (contributor) => {
 			const get = spyOn(pooledAxios, 'get').mockResolvedValue({
 				status: 200,
 				data: { contributor }
 			})
 			const response = await request(`${path}?includeSimilar=1&update=1`)
-			expect(response.statusCode).toBe(status)
-			if (status === 200) expect(response.json()).toEqual({ ...parsedAuthor, tags })
+			expect(response.statusCode).toBe(500)
 			expect(stored?.name).toBe(parsedAuthor.name)
 			expect(AuthorModel.updateOne).not.toHaveBeenCalled()
 			expect(get.mock.calls.map(([url]) => url)).toEqual([catalog])

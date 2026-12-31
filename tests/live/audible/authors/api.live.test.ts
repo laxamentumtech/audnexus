@@ -13,4 +13,12 @@ live('Audible contributors API', () => {
 		expect(author.image).toStartWith('https://')
 		expect(author.tags?.some(({ name }) => name.length > 0)).toBe(true)
 	}, 30000)
+
+	test('rejects a real book ASIN as a type mismatch, not a missing author', async () => {
+		await expect(new ApiHelper('B08G9PRS1K', 'us').process()).rejects.toMatchObject({
+			name: 'ContentTypeMismatchError',
+			statusCode: 400,
+			details: { asin: 'B08G9PRS1K', requestedType: 'author', actualType: 'book' }
+		})
+	}, 30000)
 })
