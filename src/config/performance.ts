@@ -64,6 +64,9 @@ export const PerformanceConfigSchema = z.object({
 	/** Max concurrent scheduler operations */
 	SCHEDULER_CONCURRENCY: z.number().int().positive().default(5),
 
+	/** Shared HTTP attempt rate per worker, independent of concurrency. Zero disables pacing. */
+	SCHEDULER_REQUESTS_PER_SECOND: z.number().int().min(0).default(5),
+
 	/** Hard cap for max per-region concurrency in batch processing */
 	SCHEDULER_MAX_PER_REGION: z.number().int().positive().default(5),
 
@@ -146,6 +149,10 @@ export function createPerformanceConfig(): PerformanceConfig {
 	// anything else falls back to the default (7 days / 0 = unlimited).
 	const updateThresholdDays = parseNonNegativeInt(process.env.UPDATE_THRESHOLD, 7)
 	const schedulerMaxItems = parseNonNegativeInt(process.env.SCHEDULER_MAX_ITEMS, 0)
+	const schedulerRequestsPerSecond = parseNonNegativeInt(
+		process.env.SCHEDULER_REQUESTS_PER_SECOND,
+		5
+	)
 
 	// Handle invalid values before passing to Zod
 	const validatedMaxConcurrent =
@@ -199,6 +206,7 @@ export function createPerformanceConfig(): PerformanceConfig {
 		METRICS_ENABLED: parseBoolean(process.env.METRICS_ENABLED) ?? false,
 		MAX_CONCURRENT_REQUESTS: validatedMaxConcurrent,
 		SCHEDULER_CONCURRENCY: validatedSchedulerConcurrency,
+		SCHEDULER_REQUESTS_PER_SECOND: schedulerRequestsPerSecond,
 		SCHEDULER_MAX_PER_REGION: validatedSchedulerMaxPerRegion,
 		SCHEDULER_BATCH_SIZE: validatedSchedulerBatchSize,
 		SCHEDULER_ITEM_TIMEOUT_MS: schedulerItemTimeoutMs,
@@ -226,6 +234,7 @@ export const DEFAULT_PERFORMANCE_CONFIG: Readonly<PerformanceConfig> = {
 	METRICS_ENABLED: false,
 	MAX_CONCURRENT_REQUESTS: 50,
 	SCHEDULER_CONCURRENCY: 5,
+	SCHEDULER_REQUESTS_PER_SECOND: 5,
 	SCHEDULER_MAX_PER_REGION: 5,
 	SCHEDULER_BATCH_SIZE: 1000,
 	SCHEDULER_ITEM_TIMEOUT_MS: 120000,

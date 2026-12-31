@@ -587,6 +587,43 @@ describe('PerformanceConfig', () => {
 		})
 	})
 
+	describe('SCHEDULER_REQUESTS_PER_SECOND', () => {
+		it('should default to 5 when not set', () => {
+			delete process.env.SCHEDULER_REQUESTS_PER_SECOND
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
+		})
+
+		it('should parse a valid value', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = '10'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(10)
+		})
+
+		it('should parse 0 (unlimited pacing)', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = '0'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(0)
+		})
+
+		it('should fallback to 5 for negative values', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = '-5'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
+		})
+
+		it('should fallback to 5 for non-numeric values', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = 'abc'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
+		})
+
+		it('should fallback to 5 for decimal values', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = '2.5'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
+		})
+
+		it('should fallback to 5 for partially-numeric values', () => {
+			process.env.SCHEDULER_REQUESTS_PER_SECOND = '5rps'
+			expect(createPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
+		})
+	})
+
 	describe('Singleton Pattern', () => {
 		it('should return same instance from getPerformanceConfig', () => {
 			const config1 = getPerformanceConfig()
@@ -664,6 +701,7 @@ describe('PerformanceConfig', () => {
 			expect(DEFAULT_PERFORMANCE_CONFIG.CIRCUIT_BREAKER_ENABLED).toBe(true)
 			expect(DEFAULT_PERFORMANCE_CONFIG.MAX_CONCURRENT_REQUESTS).toBe(50)
 			expect(DEFAULT_PERFORMANCE_CONFIG.SCHEDULER_CONCURRENCY).toBe(5)
+			expect(DEFAULT_PERFORMANCE_CONFIG.SCHEDULER_REQUESTS_PER_SECOND).toBe(5)
 			expect(DEFAULT_PERFORMANCE_CONFIG.SCHEDULER_MAX_PER_REGION).toBe(5)
 			expect(DEFAULT_PERFORMANCE_CONFIG.SCHEDULER_BATCH_SIZE).toBe(1000)
 			expect(DEFAULT_PERFORMANCE_CONFIG.JITTER_MS).toEqual({ min: 0, max: 5000 })
@@ -680,6 +718,7 @@ describe('PerformanceConfig', () => {
 				'METRICS_ENABLED',
 				'MAX_CONCURRENT_REQUESTS',
 				'SCHEDULER_CONCURRENCY',
+				'SCHEDULER_REQUESTS_PER_SECOND',
 				'SCHEDULER_MAX_PER_REGION',
 				'SCHEDULER_BATCH_SIZE',
 				'JITTER_MS',

@@ -206,6 +206,7 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `HTTP_MAX_SOCKETS` | `50` | Maximum pooled HTTP sockets. Values above `50` are clamped. |
 | `HTTP_TIMEOUT_MS` | `30000` | HTTP request timeout in milliseconds. |
 | `SCHEDULER_CONCURRENCY` | `5` | Maximum concurrent scheduler operations. |
+| `SCHEDULER_REQUESTS_PER_SECOND` | `5` | Maximum request starts per second in one worker process. `0` removes pacing. |
 | `SCHEDULER_MAX_PER_REGION` | `5` | Maximum per-region concurrency in batch processing. |
 | `SCHEDULER_BATCH_SIZE` | `1000` | Documents per pagination batch, capped at `10000`. |
 | `SCHEDULER_ITEM_TIMEOUT_MS` | `120000` | Per-item wait deadline in milliseconds. `0` disables it. A late handler can continue and its writes can still land. |
@@ -214,6 +215,8 @@ These are application defaults unless noted otherwise. Set them on each process 
 | `AUDIBLE_BATCH_SIZE` | `1` | Ratings-backfill batch size. Values from `2` to `50` use Audible's undocumented multi-ASIN endpoint for same-region books. Stubs and failed chunks fall back to individual requests. |
 
 The worker creates or refreshes the enabled schedules and enqueues startup passes where needed. You do not need to set up the scheduler manually.
+
+At the default rate, each worker starts requests at least 200 ms apart. Refreshes and ratings backfills share the limit, including retries and fallback requests. Public API requests are unaffected. Set `SCHEDULER_REQUESTS_PER_SECOND` to a whole number and restart the worker to apply it. `0` disables this limit without changing concurrency, jitter, or adaptive cooldown.
 
 Both the API and the worker read the same interval variables and apply them to the shared Redis at startup. Set them to the same values on both processes: a restart of either one rewrites the schedules from its own environment. For example, with `UPDATE_INTERVAL_AUTHORS=0` set only on the worker, a later API restart recreates the author schedule at the base cadence. A non-numeric `UPDATE_INTERVAL_AUTHORS` or `UPDATE_INTERVAL_BOOKS` value is treated as unset and falls back to `UPDATE_INTERVAL`, or to the 30-day default when that variable is unset or invalid.
 
