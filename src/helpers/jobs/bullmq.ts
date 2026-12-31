@@ -53,9 +53,9 @@ export const RETRY_BACKOFF_MS = 300000
  * of the hour-long freeze observed on the dev stack (2026-10-06: a restart
  * mid-job left an active repeatable job with a dead owner; with
  * every=36500 days nothing re-fired until the lock expired). */
-export const LOCK_DURATION_MS = 120_000
+export const LOCK_DURATION_MS = 300_000
 /** How often the worker checks for stalled jobs (crashed mid-process). */
-export const STALLED_CHECK_INTERVAL_MS = 30000
+export const STALLED_CHECK_INTERVAL_MS = 60000
 /** Retention: last N completed/failed job records kept per queue. */
 export const RETENTION_COMPLETED = 100
 export const RETENTION_FAILED = 200
@@ -66,9 +66,10 @@ export const JOB_RETRIES = {
 	backoff: { type: 'fixed' as const, delay: RETRY_BACKOFF_MS }
 } as const
 
-/** Long-running passes must never lose the lock: BullMQ heartbeats the token on
- * every awaited microtask, so the 2m LOCK_DURATION_MS only trips on a truly
- * dead worker. */
+/** Long-running passes must never lose the lock: BullMQ heartbeats the token
+ * every lockDuration/2. 5 minutes plus a five-stall allowance tolerates a
+ * paused/starved container (the live failure was repeated "could not renew
+ * lock" while the job was still making progress, followed by a restart). */
 const WORKER_OPTIONS: Omit<WorkerOptions, 'connection'> = {
 	// One job at a time (not per job name). The three update passes share one
 	// rate-limited upstream (one IP) and one process-wide adaptive cooldown:
@@ -85,7 +86,10 @@ const WORKER_OPTIONS: Omit<WorkerOptions, 'connection'> = {
 	// Bulk jobs (the ratings backfill) run for days. The default of 1 turns
 	// any deploy/restart into a hard job failure ("job stalled more than
 	// allowable limit"); with a higher budget the job is recovered and
-	// resumes instead of needing a manual re-enqueue.
+	// resumes instead of needing a manual re-enqueue. Five stalls covers
+	// repeated deploy/restart windows on a multi-day pass; a job that
+	// stalls more often is genuinely stuck and is failed instead of
+	// recovered again.
 	maxStalledCount: 5,
 	removeOnComplete: { count: RETENTION_COMPLETED },
 	removeOnFail: { count: RETENTION_FAILED }
@@ -380,10 +384,11 @@ export async function enqueueBackfillRatings(options?: {
 	}
 }
 
-/** Per-collection refresh interval in days: authors/books share the hot
- * `UPDATE_INTERVAL` cadence; chapters run on the slow `UPDATE_INTERVAL_CHAPTERS`
- * cadence (chapter lists rarely change, and a full 943k-row sweep is the
- * biggest contributor to upstream rate-limiting). */
+/** Per-collection refresh interval in days: authors/books default to the hot
+ * `UPDATE_INTERVAL` cadence, optionally overridden per collection by
+ * `UPDATE_INTERVAL_AUTHORS` / `UPDATE_INTERVAL_BOOKS`; chapters run on the
+ * slow `UPDATE_INTERVAL_CHAPTERS` cadence (chapter lists rarely change, and a
+ * full 943k-row sweep is the biggest contributor to upstream rate-limiting). */
 export interface UpdateSchedulerIntervals {
 	authors: number
 	books: number
@@ -391,17 +396,21 @@ export interface UpdateSchedulerIntervals {
 }
 
 /** Derive the per-collection refresh intervals (days) from the environment:
- * authors/books share `UPDATE_INTERVAL` (default 30); chapters run on
- * `UPDATE_INTERVAL_CHAPTERS` (default 30). A non-positive value disables that
- * collection's scheduler (see upsertUpdateSchedulers). */
+ * authors/books default to `UPDATE_INTERVAL` (default 30), optionally
+ * overridden per collection by `UPDATE_INTERVAL_AUTHORS` /
+ * `UPDATE_INTERVAL_BOOKS`; chapters run on `UPDATE_INTERVAL_CHAPTERS`
+ * (default 30). A non-positive value disables that collection's scheduler
+ * (see upsertUpdateSchedulers). */
 export function getUpdateSchedulerIntervals(): UpdateSchedulerIntervals {
 	// Strict `\d+` parse (shared with the performance config): an explicit 0
 	// disables the collection (see upsertUpdateSchedulers), while garbage like
-	// ' ', '0x1E' or 'Infinity' falls back to the 30-day default instead of
-	// silently disabling or producing a non-finite interval.
+	// ' ', '0x1E' or 'Infinity' falls back — for the per-collection overrides
+	// to `UPDATE_INTERVAL`, for the base to the 30-day default.
 	const base = parseNonNegativeInt(process.env.UPDATE_INTERVAL, 30)
+	const authors = parseNonNegativeInt(process.env.UPDATE_INTERVAL_AUTHORS, base)
+	const books = parseNonNegativeInt(process.env.UPDATE_INTERVAL_BOOKS, base)
 	const chapters = parseNonNegativeInt(process.env.UPDATE_INTERVAL_CHAPTERS, 30)
-	return { authors: base, books: base, chapters }
+	return { authors, books, chapters }
 }
 
 /** Replace the toad-scheduler LongIntervalJob: one BullMQ repeatable job per
@@ -632,7 +641,7 @@ export function createWorker(logger: FastifyBaseLogger): Worker {
 	worker.on('stalled', (jobId) => logger.warn(`Job ${jobId} stalled; will retry`))
 	// BullMQ recommends an error listener; without one worker-level connection
 	// errors surface as unhandled 'error' events and can kill the process.
-	worker.on('error', (err) => logger.error(`Worker error: ${err.message}`))
+	worker.on('error', (err) => logger.error(`Worker error: ${err.stack ?? err.message}`))
 	return worker
 }
 

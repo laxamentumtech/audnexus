@@ -17,6 +17,7 @@ mock.module('#helpers/utils/sleep', () => {
 })
 
 import type { AxiosResponse } from 'axios'
+import { CanceledError } from 'axios'
 
 import {
 	getConsecutiveRateLimited,
@@ -200,6 +201,63 @@ describe('fetchPlus should', () => {
 		} finally {
 			randomSpy.mockRestore()
 		}
+	})
+
+	test('does not retry 400: rejects after one request', async () => {
+		const response = { status: 400, data: { message: 'Invalid response group(s) requested' } }
+		mockGet.mockImplementation(() => Promise.reject(Object.assign(new Error('400'), { response })))
+
+		await expect(fetchPlus('test.com')).rejects.toEqual(response)
+		expect(pooledAxios.get).toHaveBeenCalledTimes(1)
+		expect(sleepDelays).toEqual([])
+	})
+
+	test('does not retry 404: rejects after one request', async () => {
+		const response = { status: 404, data: {} }
+		mockGet.mockImplementation(() => Promise.reject(Object.assign(new Error('404'), { response })))
+
+		await expect(fetchPlus('test.com')).rejects.toEqual(response)
+		expect(pooledAxios.get).toHaveBeenCalledTimes(1)
+		expect(sleepDelays).toEqual([])
+	})
+
+	test('does not retry 410: rejects after one request', async () => {
+		const response = { status: 410 }
+		mockGet.mockImplementation(() => Promise.reject(Object.assign(new Error('410'), { response })))
+
+		await expect(fetchPlus('test.com')).rejects.toEqual(response)
+		expect(pooledAxios.get).toHaveBeenCalledTimes(1)
+		expect(sleepDelays).toEqual([])
+	})
+
+	test('retries 408: request timeout is transient', async () => {
+		const response = { status: 408 }
+		const successResponse = { data: 'success', status: 200 } as AxiosResponse
+		mockGet
+			.mockImplementationOnce(() => Promise.reject(Object.assign(new Error('408'), { response })))
+			.mockResolvedValueOnce(successResponse)
+
+		const result = await fetchPlus('test.com')
+		expect(result).toEqual(successResponse)
+		expect(pooledAxios.get).toHaveBeenCalledTimes(2)
+		expect(sleepDelays).toEqual([])
+	})
+
+	test('still retries 429', async () => {
+		const mockError = {
+			response: {
+				status: 429,
+				headers: {}
+			}
+		}
+		const successResponse = { data: 'success', status: 200 } as AxiosResponse
+
+		mockGet.mockRejectedValueOnce(mockError).mockResolvedValueOnce(successResponse)
+
+		const response = await fetchPlus('test.com')
+		expect(response).toEqual(successResponse)
+		expect(pooledAxios.get).toHaveBeenCalledTimes(2)
+		expect(sleepDelays).toEqual([1000])
 	})
 
 	test('honor Retry-After header on 503', async () => {
@@ -430,6 +488,66 @@ describe('fetchPlus should', () => {
 		expect(pooledAxios.get).toHaveBeenCalledTimes(1)
 		expect(sleepDelays).toEqual([])
 		expect(getCooldownMs()).toBe(0)
+	})
+
+	test('an already-aborted signal rejects immediately without a request, retry, or cooldown', async () => {
+		// The caller aborted before the request was even issued: fetchPlus
+		// must reject without hitting axios at all, without retrying, and
+		// without registering the abort as upstream rate-limit pressure.
+		const controller = new AbortController()
+		controller.abort()
+		mockGet.mockImplementation(() => {
+			throw new Error('axios should not be called for an aborted signal')
+		})
+
+		let caught: unknown
+		try {
+			await fetchPlus('test.com', { signal: controller.signal })
+		} catch (e) {
+			caught = e
+		}
+
+		expect(caught).toBeInstanceOf(CanceledError)
+		expect(pooledAxios.get).not.toHaveBeenCalled()
+		expect(sleepDelays).toEqual([])
+		expect(getCooldownMs()).toBe(0)
+		expect(getConsecutiveRateLimited()).toBe(0)
+	})
+
+	test('a late 503 from an in-flight aborted request is one attempt, no retry, no cooldown', async () => {
+		// The request is in flight, the caller aborts, and THEN the deferred
+		// response rejects with a 503. The abort must win: one axios attempt,
+		// no retry delay, and the late 503 must NOT raise the shared adaptive
+		// cooldown (an abandoned item must not touch the cooldown after its
+		// per-book fallback has started).
+		const controller = new AbortController()
+		const deferred = Promise.withResolvers<unknown>()
+		mockGet.mockImplementation(() => deferred.promise)
+
+		const pending = fetchPlus('test.com', { signal: controller.signal })
+		// The request is in flight; now abort it.
+		controller.abort()
+		// The deferred response settles with a 503 AFTER the abort.
+		const fiveHundredThree = Object.assign(new Error('Request failed'), {
+			response: { status: 503, headers: {} }
+		})
+		deferred.reject(fiveHundredThree)
+
+		let caught: unknown
+		try {
+			await pending
+		} catch (e) {
+			caught = e
+		}
+
+		// One attempt, no retry delay, cooldown untouched.
+		expect(pooledAxios.get).toHaveBeenCalledTimes(1)
+		expect(sleepDelays).toEqual([])
+		expect(getCooldownMs()).toBe(0)
+		expect(getConsecutiveRateLimited()).toBe(0)
+		// The rejection is the late 503 reason (the abort path rejects the
+		// in-flight reason as-is), not a synthesized CanceledError.
+		expect(caught).toBe(fiveHundredThree)
 	})
 
 	test('control: a plain 503 without a redirect URL still retries 3x and raises the cooldown', async () => {
