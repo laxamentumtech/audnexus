@@ -6,7 +6,7 @@ import type { FastifyBaseLogger } from 'fastify'
 import { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
 
-import { parseNonNegativeInt } from '#config/performance'
+import { getPerformanceConfig, parseNonNegativeInt } from '#config/performance'
 import { getCacheRedisUrl } from '#config/redis'
 import BookBackfillHelper from '#helpers/routes/BookBackfillHelper'
 import {
@@ -16,6 +16,7 @@ import {
 	startShutdownBudget
 } from '#helpers/utils/shutdownBudget'
 import UpdateScheduler from '#helpers/utils/UpdateScheduler'
+import { createRequestPacer, workerRequestPacing } from '#helpers/utils/workerRequestPacing'
 
 export const QUEUE_NAME = 'audnexus'
 
@@ -627,10 +628,15 @@ export async function handleJob(
 
 let worker: Worker | null = null
 export function createWorker(logger: FastifyBaseLogger): Worker {
-	worker = new Worker(QUEUE_NAME, (job) => handleJob(job, logger), {
-		...WORKER_OPTIONS,
-		connection: getQueueRedis()
-	})
+	const rate = getPerformanceConfig().SCHEDULER_REQUESTS_PER_SECOND
+	const pace = rate > 0 ? createRequestPacer(rate) : undefined
+	logger.info(`Worker request limit: ${rate > 0 ? `${rate}/s` : 'disabled'}`)
+	worker = new Worker(
+		QUEUE_NAME,
+		(job) =>
+			pace ? workerRequestPacing.run(pace, handleJob, job, logger) : handleJob(job, logger),
+		{ ...WORKER_OPTIONS, connection: getQueueRedis() }
+	)
 	worker.on('completed', (job) => logger.info(`Job ${job.id} (${job.name}) completed`))
 	worker.on('failed', (job, err) =>
 		logger.error(`Job ${job?.id} (${job?.name}) failed: ${err.message}`)

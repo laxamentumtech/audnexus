@@ -4,6 +4,7 @@ import { registerRateLimited } from '#helpers/utils/adaptiveCooldown'
 import pooledAxios from '#helpers/utils/connectionPool'
 import sleep from '#helpers/utils/sleep'
 import { isUpstreamGoneRedirect, UpstreamGoneError } from '#helpers/utils/upstreamGone'
+import { workerRequestPacing } from '#helpers/utils/workerRequestPacing'
 
 const MAX_BACKOFF_MS = 8000
 
@@ -78,8 +79,9 @@ function fetchPlus(
 		return Promise.reject(new CanceledError())
 	}
 	return new Promise((resolve, reject) => {
-		pooledAxios
-			.get(url, options)
+		const pacedGet = workerRequestPacing.getStore()
+		const request = pacedGet ? pacedGet(url, options) : pooledAxios.get(url, options)
+		request
 			.then((response: AxiosResponse) => {
 				if (response.status === 200) {
 					// No cooldown decay here: a bare 200 is not proof the response

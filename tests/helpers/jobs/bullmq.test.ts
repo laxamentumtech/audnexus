@@ -7,6 +7,7 @@ import {
 	it,
 	type Mock,
 	mock,
+	spyOn,
 	vi
 } from 'bun:test'
 
@@ -122,6 +123,9 @@ mock.module('#helpers/routes/BookBackfillHelper', () => ({
 	}
 }))
 
+import type { AxiosResponse } from 'axios'
+
+import { getPerformanceConfig, setPerformanceConfig } from '#config/performance'
 import {
 	BACKFILL_ENQUEUE_LOCK_KEY,
 	BACKFILL_ENQUEUE_LOCK_TTL_MS,
@@ -147,13 +151,15 @@ import {
 	upsertUpdateSchedulers,
 	withCommandTimeout
 } from '#helpers/jobs/bullmq'
+import pooledAxios from '#helpers/utils/connectionPool'
+import fetchPlus from '#helpers/utils/fetchPlus'
 import {
 	closeWithTimeout,
 	remainingShutdownBudget,
 	SHUTDOWN_REDIS_BUDGET_MS,
 	startShutdownBudget
 } from '#helpers/utils/shutdownBudget'
-import { TEST_REDIS_URL } from '#tests/setup/performanceConfig'
+import { createTestPerformanceConfig, TEST_REDIS_URL } from '#tests/setup/performanceConfig'
 
 let savedRedisUrl: string | undefined
 let savedRedisCacheUrl: string | undefined
@@ -1215,6 +1221,46 @@ describe('bullmq queue helpers', () => {
 		expect(options.stalledInterval).toBe(STALLED_CHECK_INTERVAL_MS)
 		expect(options.maxStalledCount).toBe(5)
 	})
+
+	it.each([
+		{ rate: 2, starts: [0, 500] },
+		{ rate: 0, starts: [0, 0] }
+	])(
+		'paces worker requests at $rate requests per second (0 disables pacing)',
+		async ({ rate, starts }) => {
+			const savedConfig = getPerformanceConfig()
+			const actualStarts: number[] = []
+			const get = spyOn(pooledAxios, 'get').mockImplementation(async () => {
+				actualStarts.push(Date.now())
+				return { status: 200 } as AxiosResponse
+			})
+			// Let both requests reach the worker's pacer before advancing its clock.
+			const nextTurn = new Promise<void>((resolve) => setImmediate(resolve))
+			vi.useFakeTimers({ now: 0 })
+			const now = spyOn(performance, 'now').mockImplementation(() => Date.now())
+			try {
+				setPerformanceConfig(createTestPerformanceConfig({ SCHEDULER_REQUESTS_PER_SECOND: rate }))
+				mockSchedulerUpdateAuthors.mockImplementationOnce(async () => {
+					await Promise.all([fetchPlus('first'), fetchPlus('second')])
+					return { total: 2, updated: 2, unchanged: 0, gone: 0, failures: 0 }
+				})
+				createWorker(createMockLogger())
+				const processJob = workerConstructorArgs[0][1] as (job: {
+					name: string
+				}) => Promise<unknown>
+				const job = processJob({ name: JOB_NAMES.updateAuthors })
+				await nextTurn
+				if (vi.getTimerCount()) vi.advanceTimersToNextTimer()
+				await job
+				expect(actualStarts).toEqual(starts)
+			} finally {
+				now.mockRestore()
+				vi.useRealTimers()
+				get.mockRestore()
+				setPerformanceConfig(savedConfig)
+			}
+		}
+	)
 
 	it('bounds closeQueue when queue and both Redis clients hang offline, so shutdown continues', async () => {
 		const hanging = new Promise<never>(() => {})

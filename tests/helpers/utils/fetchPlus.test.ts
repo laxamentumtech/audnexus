@@ -27,6 +27,7 @@ import {
 import pooledAxios from '#helpers/utils/connectionPool'
 import fetchPlus from '#helpers/utils/fetchPlus'
 import { UpstreamGoneError } from '#helpers/utils/upstreamGone'
+import { createRequestPacer, workerRequestPacing } from '#helpers/utils/workerRequestPacing'
 
 let mockStatus: { status: number; headers?: Record<string, string> }
 
@@ -39,6 +40,62 @@ describe('fetchPlus should', () => {
 	afterEach(() => {
 		mock.restore()
 		resetCooldown()
+	})
+
+	test('shares one paced budget across retries, fallbacks and concurrent regions', async () => {
+		let clock = 0
+		const starts: number[] = []
+		const pace = createRequestPacer(
+			5,
+			() => clock,
+			async (ms) => {
+				// A late timer must not let multiple requests catch up at once.
+				clock += ms + (clock === 0 ? 700 : 0)
+			}
+		)
+		let retry = true
+		mockGet.mockImplementation(async (url: string) => {
+			starts.push(clock)
+			if (url === 'us' && retry) {
+				retry = false
+				throw { response: { status: 500 } }
+			}
+			return { status: 200 }
+		})
+		await workerRequestPacing.run(pace, async () => {
+			await Promise.all(['us', 'uk', 'de', 'ca', 'au'].map((region) => fetchPlus(region)))
+			await fetchPlus('fallback')
+		})
+		expect(starts).toEqual([0, 900, 1100, 1300, 1500, 1700, 1900])
+	})
+
+	test('queued batch cancellation skips the request without delaying foreground lookups', async () => {
+		const waiting = Promise.withResolvers<number>()
+		const advance = Promise.withResolvers<void>()
+		const controller = new AbortController()
+		let clock = 0
+		const pace = createRequestPacer(
+			2,
+			() => clock,
+			async (ms) => {
+				waiting.resolve(ms)
+				await advance.promise
+				clock += ms
+			}
+		)
+		mockGet.mockResolvedValue({ status: 200 })
+		await workerRequestPacing.run(pace, () => fetchPlus('first'))
+		const queued = workerRequestPacing.run(pace, () =>
+			fetchPlus('abandoned', { signal: controller.signal })
+		)
+		expect(await waiting.promise).toBe(500)
+		controller.abort()
+		await fetchPlus('foreground')
+		advance.resolve()
+		await expect(queued).rejects.toBeInstanceOf(CanceledError)
+		await workerRequestPacing.run(pace, () => fetchPlus('next'))
+		expect(clock).toBe(500)
+		expect(mockGet.mock.calls.map(([url]) => url)).toEqual(['first', 'foreground', 'next'])
 	})
 
 	test('return response', async () => {
