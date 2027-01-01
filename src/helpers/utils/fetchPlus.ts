@@ -68,7 +68,16 @@ function fetchPlus(
 	options: AxiosRequestConfig = {},
 	retries = 0
 ): Promise<AxiosResponse> {
-	if (options.signal?.aborted) return Promise.reject(new CanceledError())
+	// An aborted caller has abandoned the request: reject immediately,
+	// WITHOUT registering the abort as an upstream rate-limit signal — a
+	// deadline-expired batch item must not touch the shared adaptive
+	// cooldown after its per-book fallback has started.
+	if (options.signal?.aborted) {
+		// `AxiosRequestConfig.signal` is a `GenericAbortSignal` (`aborted`
+		// only, no `reason`), so the rejection is the same shape axios
+		// itself produces for a canceled request.
+		return Promise.reject(new CanceledError())
+	}
 	return new Promise((resolve, reject) => {
 		const pacedGet = workerRequestPacing.getStore()
 		const request = pacedGet ? pacedGet(url, options) : pooledAxios.get(url, options)
