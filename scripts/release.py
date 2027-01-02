@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -281,6 +282,7 @@ class Repository:
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 DOCS_ASSET = "index.html"
+DOCS_PROVENANCE_ASSET = "index.html.provenance"
 DOCS_LABEL = re.compile(
     r"source=(?P<source>[0-9a-f]{40}) "
     r"version=(?P<version>v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)) "
@@ -370,14 +372,21 @@ def docs_label(source, version, sha256):
     return f"source={source} version={version} sha256={sha256}"
 
 
+def docs_provenance(source, version, sha256):
+    return (docs_label(source, version, sha256) + "\n").encode()
+
+
 def release_assets(repo, tag):
     """Release asset lookup by the draft-aware exact-tag listing; no uploads bypass it."""
     record = repo.release_tag_record(repo.repository(), tag)
     if record is None:
         raise ReleaseError(f"Release {tag} has no source-bound release record")
-    assets = [asset for asset in record.get("assets") or [] if asset.get("name") == DOCS_ASSET]
-    require(len(assets) <= 1, f"Ambiguous {DOCS_ASSET} release assets")
-    return assets[0] if assets else None
+    assets = record.get("assets") or []
+    docs = [asset for asset in assets if asset.get("name") == DOCS_ASSET]
+    provenance = [asset for asset in assets if asset.get("name") == DOCS_PROVENANCE_ASSET]
+    require(len(docs) <= 1, f"Ambiguous {DOCS_ASSET} release assets")
+    require(len(provenance) <= 1, f"Ambiguous {DOCS_PROVENANCE_ASSET} release assets")
+    return (docs[0] if docs else None, provenance[0] if provenance else None)
 
 
 def asset_sha256(repo, asset):
@@ -389,23 +398,59 @@ def asset_sha256(repo, asset):
     return hashlib.sha256(repo.api_asset_download(repo.repository(), asset["id"])).hexdigest()
 
 
-def verify_docs_asset(repo, asset, source, version, built):
-    repository = repo.repository()
+def verify_provenance_asset(repo, asset, source, version, built):
+    require(asset.get("name") == DOCS_PROVENANCE_ASSET, "Docs provenance asset identity mismatch")
+    require((asset.get("label") or "") in ("", DOCS_PROVENANCE_ASSET),
+            f"Unrecognized docs provenance asset label: {asset.get('label')!r}")
+    expected = docs_provenance(source, version, built)
+    remote = asset.get("digest")
+    if remote:
+        require(isinstance(remote, str) and DIGEST.fullmatch(remote),
+                f"Invalid release asset digest: {remote!r}")
+        require(remote.removeprefix("sha256:") == hashlib.sha256(expected).hexdigest(),
+                "Release docs provenance differs from the expected source, version and digest")
+    else:
+        require(repo.api_asset_download(repo.repository(), asset["id"]) == expected,
+                "Release docs provenance differs from the expected source, version and digest")
+
+
+def verify_docs_asset(repo, asset, provenance, source, version, built):
     require(asset.get("name") == DOCS_ASSET, "Docs asset identity mismatch")
     actual = asset_sha256(repo, asset)
     label = asset.get("label") or ""
-    if label:
+    if label and label != DOCS_ASSET:
         match = DOCS_LABEL.fullmatch(label)
-        require(match, f"Unrecognized docs asset provenance: {label!r}")
+        require(match, f"Unrecognized docs asset label: {label!r}")
         require(match["source"] == source, "Release docs asset is bound to another source")
         require(match["version"] == version, "Release docs asset is bound to another version")
         require(match["sha256"] == actual, "Release docs asset bytes differ from the recorded digest")
     require(actual == built, "Release docs asset bytes differ from the built documentation")
-    expected = docs_label(source, version, built)
-    if label != expected:
-        updated = repo.api(f"repos/{repository}/releases/assets/{asset['id']}", "PATCH",
-                           {"label": expected})
-        require(updated.get("label") == expected, "Docs asset provenance was not recorded")
+    if provenance is not None:
+        verify_provenance_asset(repo, provenance, source, version, built)
+
+
+def upload_provenance_asset(repo, tag, source, version, built):
+    """Upload the provenance sidecar unless a concurrent upload already recorded it."""
+    provenance = release_assets(repo, tag)[1]
+    if provenance is not None:
+        return provenance
+    with tempfile.TemporaryDirectory(prefix="audnexus-release-provenance-") as temp:
+        path = Path(temp) / DOCS_PROVENANCE_ASSET
+        path.write_bytes(docs_provenance(source, version, built))
+        try:
+            repo.run("gh", "release", "upload", tag,
+                     f"{path}#{DOCS_PROVENANCE_ASSET}", "--repo", repo.repository())
+        except ReleaseError as error:
+            provenance = release_assets(repo, tag)[1]
+            require(provenance is not None,
+                    f"Documentation provenance upload for {tag} failed: {error}")
+            return provenance
+    deadline = time.monotonic() + 120
+    while provenance is None and time.monotonic() < deadline:
+        time.sleep(2)
+        provenance = release_assets(repo, tag)[1]
+    require(provenance is not None, f"Uploaded documentation provenance for {tag} was not visible")
+    return provenance
 
 
 def publish_docs_asset(repo, source, version):
@@ -417,44 +462,47 @@ def publish_docs_asset(repo, source, version):
     require(built_path.is_file(), f"Missing built documentation: {built_path}")
     built = sha256_file(built_path)
     repository = repo.repository()
-    asset = release_assets(repo, tag)
-    if asset is not None:
-        verify_docs_asset(repo, asset, source, tag, built)
-        print(f"Verified immutable release docs: {tag} {source} {asset['browser_download_url']}")
-        return
-    label = docs_label(source, tag, built)
+    docs, provenance = release_assets(repo, tag)
     created = False
-    try:
-        repo.run("gh", "release", "upload", tag,
-                 f"{built_path.relative_to(repo.root).as_posix()}#{label}", "--repo", repository)
-    except ReleaseError as error:
-        # A concurrent upload is acceptable only when it is byte/provenance-identical.
-        asset = release_assets(repo, tag)
-        require(asset is not None, f"Documentation upload for {tag} failed: {error}")
-    else:
-        created = True
-        deadline = time.monotonic() + 120
-        while asset is None and time.monotonic() < deadline:
-            time.sleep(2)
-            asset = release_assets(repo, tag)
-        require(asset is not None, f"Uploaded documentation for {tag} was not visible")
-    verify_docs_asset(repo, asset, source, tag, built)
+    if docs is None:
+        try:
+            repo.run("gh", "release", "upload", tag,
+                     f"{built_path.relative_to(repo.root).as_posix()}#{DOCS_ASSET}", "--repo", repository)
+        except ReleaseError as error:
+            # A concurrent upload is acceptable only when it is byte/provenance-identical.
+            docs, provenance = release_assets(repo, tag)
+            require(docs is not None, f"Documentation upload for {tag} failed: {error}")
+        else:
+            created = True
+            deadline = time.monotonic() + 120
+            while docs is None and time.monotonic() < deadline:
+                time.sleep(2)
+                docs, provenance = release_assets(repo, tag)
+            require(docs is not None, f"Uploaded documentation for {tag} was not visible")
+    verify_docs_asset(repo, docs, provenance, source, tag, built)
+    if provenance is None:
+        # Legacy provenance lived in the asset label; move it to the sidecar
+        # before replacing the label with the file name.
+        provenance = upload_provenance_asset(repo, tag, source, tag, built)
+        verify_provenance_asset(repo, provenance, source, tag, built)
+    if (docs.get("label") or "") != DOCS_ASSET:
+        updated = repo.api(f"repos/{repository}/releases/assets/{docs['id']}", "PATCH",
+                           {"label": DOCS_ASSET})
+        require(updated.get("label") == DOCS_ASSET, "Docs asset display label was not recorded")
     action = "Published" if created else "Verified"
-    print(f"{action} immutable release docs: {tag} {source} {asset['browser_download_url']}")
+    print(f"{action} immutable release docs: {tag} {source} {docs['browser_download_url']}")
 
 
 def verify_release_docs(repo, tag, source):
     require(repo.api_tag_target(tag) == source, f"Tag {tag} does not point at the frozen source")
-    asset = release_assets(repo, tag)
-    require(asset is not None, f"Release {tag} has no immutable {DOCS_ASSET} documentation asset")
-    label = asset.get("label") or ""
-    match = DOCS_LABEL.fullmatch(label)
-    require(match, "Release docs asset provenance is missing or unrecognized")
-    require(match["source"] == source, "Release docs asset is bound to another source")
-    require(match["version"] == tag, "Release docs asset is bound to another version")
-    require(match["sha256"] == asset_sha256(repo, asset),
-            "Release docs asset bytes differ from the recorded digest")
-    return asset
+    docs, provenance = release_assets(repo, tag)
+    require(docs is not None, f"Release {tag} has no immutable {DOCS_ASSET} documentation asset")
+    actual = asset_sha256(repo, docs)
+    verify_docs_asset(repo, docs, provenance, source, tag, actual)
+    if provenance is None:
+        require(DOCS_LABEL.fullmatch(docs.get("label") or ""),
+                "Release docs asset provenance is missing or unrecognized")
+    return docs
 
 
 def dispatch_docs(repo, source, version, correlation):
